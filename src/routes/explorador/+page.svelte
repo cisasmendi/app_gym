@@ -1,14 +1,25 @@
 <script>
-  import MuscleExplorer from './components/MuscleExplorer.svelte'
-  import { allExercises } from './lib/openGym/exercises.js'
-  import { MUSCLES } from './lib/openGym/muscles.js'
-  import { t, setLang, langChange } from './lib/openGym/i18n.js'
+  import MuscleExplorer from '../../components/MuscleExplorer.svelte'
+  import { hydrateCatalogue, allExercises } from '../../lib/openGym/exercises.js'
+  import { MUSCLES } from '../../lib/openGym/muscles.js'
+  import { t, setLang, applyLang, langChange } from '../../lib/openGym/i18n.js'
+  import { untrack } from 'svelte'
 
-  let body = $state('male')
-  let lang = $state(localStorage.getItem('nuevo_pagina.lang') === 'en' ? 'en' : 'es')
+  let { data } = $props()
+
+  // The catalogue and the initial language packs arrive from SQLite via +page.server.js.
+  // They are read once, before any child component reads the catalogue, and hydrating
+  // here keeps the existing openGym modules (search, muscle map, filters) working unchanged.
+  const initialData = untrack(() => data)
+  hydrateCatalogue(initialData.catalog, initialData.aliases)
+  applyLang(initialData.lang, initialData.packs)
+
   const total = allExercises({}).length
   const query = new URLSearchParams(location.search).get('m')
   const initial = MUSCLES.includes(query) ? query : null
+
+  let body = $state('male')
+  let lang = $state(initialData.lang)
 
   async function changeLang (next) {
     lang = next
@@ -39,7 +50,7 @@
   <MuscleExplorer {body} {initial} />
 
   <footer class="foot">
-    {t('Prototype only. No backend, no account, no sync. Data and geometry are copied from {0} by {1}.', 'frontend/src/lib', 'scripts/sync-openGym.mjs')}
+    {t('Local prototype · SvelteKit + SQLite · {0} exercises', total.toLocaleString())}
   </footer>
 </main>
 {/key}

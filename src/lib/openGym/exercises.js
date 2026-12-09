@@ -1,25 +1,43 @@
-import { EXDB, EXALIAS } from './exercises-data.js'
-import MUSCLE_MAP from './exercise-muscle-map.json' with { type: 'json' }
 import V13_IDS from './catalogue-v13-ids.json' with { type: 'json' }
 import { t, getVersion, exerciseNameSearchText, bindOwnExercise } from './i18n-core.js'
 import { exerciseAliases, aliasSnapshot } from './exercise-aliases.js'
 
-export { EXDB }
+// The catalogue now comes from SQLite (see src/lib/server/catalog.js) and is handed to
+// the browser once per page load. This module keeps the same runtime API the muscle map
+// and filter code already use; only the source of the rows changed.
+export const CATALOGUE = []
+export const EXIDX = {}
+const BUILTIN = new Set()
+const ALIASES = {}
+export let BODYPARTS = []
 
-// EXDB carries each exercise as the catalogue describes it in words (target, secondary muscles).
-// Where someone has drawn the muscles more precisely (catalogue "muscleMap": the compound lifts,
-// machines and Olympic lifts, ExRx-informed and owner-approved), that layer is applied here, so
-// the pickers and every muscle map see the corrected model while EXDB stays the plain list.
-const catalogueExercise = ex => {
-  const metadata = MUSCLE_MAP[ex?.id]
-  if (!metadata) return ex
-  const out = { ...ex, ...metadata }
-  if (Array.isArray(out.primaries)) out.primaries = [...out.primaries]
-  if (Array.isArray(out.secondaries)) out.secondaries = [...out.secondaries]
-  return out
+/**
+ * Populate the in-memory catalogue from the rows loaded out of SQLite. Rows already
+ * carry the catalogue "muscleMap" overrides (the server merged them), so there is no
+ * second merge here - a row is used exactly as the server sent it.
+ */
+export function hydrateCatalogue (rows, aliases = {}) {
+  CATALOGUE.length = 0
+  for (const key of Object.keys(EXIDX)) delete EXIDX[key]
+  for (const key of Object.keys(ALIASES)) delete ALIASES[key]
+  BUILTIN.clear()
+
+  for (const row of rows || []) {
+    if (!row || row.id == null) continue
+    CATALOGUE.push(row)
+    EXIDX[row.id] = row
+    BUILTIN.add(row)
+  }
+
+  for (const [id, to] of Object.entries(aliases || {})) {
+    ALIASES[id] = to
+    if (EXIDX[to]) Object.defineProperty(EXIDX, id, { value: EXIDX[to], enumerable: false, configurable: true })
+  }
+
+  BODYPARTS = [...new Set(CATALOGUE.map(e => e.bp))].sort()
+  return CATALOGUE.length
 }
 
-export const CATALOGUE = EXDB.map(catalogueExercise)
 
 // The generated dataset already supplies secondary muscles for most exercises. Keep the
 // handful of conservative catalogue additions that are useful to the muscle map here so a
@@ -42,19 +60,10 @@ export const smOf = ex => {
   return [...new Set([...base, ...(SECONDARY_ADDITIONS[ex?.id] || [])])]
 }
 
-export const EXIDX = {}
-CATALOGUE.forEach(e => { EXIDX[e.id] = e })
-// The id of a drawing that is no exercise of its own (the female figure of a male exercise) looks
-// up the exercise it draws. Never stored by the app, but a plan file or an import may carry one.
-// Not enumerable, so anything that walks the index still sees every exercise once.
-for (const [id, to] of Object.entries(EXALIAS)) {
-  if (EXIDX[to]) Object.defineProperty(EXIDX, id, { value: EXIDX[to], enumerable: false, configurable: true })
-}
 // The exercise a drawing's id stands for; any other id as it is. For ids on their way in (a plan
 // file, an import, the Coach's output), so the app goes on storing only exercise ids. An id
 // already in state is left alone: rewriting it would move history behind the user's back.
-export const canonicalExId = id => (typeof id === 'string' && Object.hasOwn(EXALIAS, id) && EXIDX[EXALIAS[id]] ? EXALIAS[id] : id)
-export const BODYPARTS = [...new Set(CATALOGUE.map(e => e.bp))].sort()
+export const canonicalExId = id => (typeof id === 'string' && Object.hasOwn(ALIASES, id) && EXIDX[ALIASES[id]] ? ALIASES[id] : id)
 
 // Equipment options present in a given list of exercises, most common first (issue #6).
 // Deriving them from the *already filtered* list keeps the chip row short and means
@@ -84,7 +93,6 @@ export function byCategory(list, cat) {
 // Custom (user-created) exercises live in synced state S.customEx (issue #11) and are
 // merged into the id index here so every EXIDX[id] lookup keeps working unchanged.
 let customIds = new Set()
-const BUILTIN = new Set(CATALOGUE)
 export function registerCustom(list) {
   customIds.forEach(id => {
     delete EXIDX[id]
@@ -191,8 +199,8 @@ export function searchScore(exercise, query) {
 const ENV = import.meta.env || {}
 // Under their own folder since v1.4.0: a docker-compose.yml from before then still mounts the old
 // dataset's media over img/ and gif/, and would hide the catalogue's files if they lived there.
-const IMG_BASE = ENV.VITE_IMG_BASE || 'exercise-media/still/'
-const GIF_BASE = ENV.VITE_GIF_BASE || 'exercise-media/clip/'
+const IMG_BASE = ENV.VITE_IMG_BASE || '/exercise-media/still/'
+const GIF_BASE = ENV.VITE_GIF_BASE || '/exercise-media/clip/'
 // The animations are MP4 loops, except in the Android release: there they are animated WebP
 // (VITE_CLIP_EXT=webp, staged from APP_MEDIA_DIR), shown as a plain image. The WebView's video
 // player stalled at every loop of these 3-second clips on real phones; an image decodes like the

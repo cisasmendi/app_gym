@@ -15,7 +15,8 @@ const copies = [
   ['body-geometry.js', 'body-geometry.js'],
   ['body-geometry-level.js', 'body-geometry-level.js'],
   ['muscle-filter.js', 'muscle-filter.js'],
-  ['exercises.js', 'exercises.js'],
+  // exercises.js is intentionally NOT copied: this project has a SQLite-backed version
+  // with hydrateCatalogue(). Re-apply that change if the upstream module is needed.
   ['i18n-core.js', 'i18n-core.js'],
   ['exercise-aliases.js', 'exercise-aliases.js'],
   ['catalogue-langs.js', 'catalogue-langs.js'],
@@ -57,6 +58,7 @@ async function main() {
   }
   await writeFile(join(out, 'muscles.js'), muscles.replace(MUSCLES_IMPORTS, COMPAT_IMPORTS), 'utf8')
   console.log('openGym module synced into', out)
+  console.log('Now run "npm run db:seed" to rebuild data/app.db from the synced data.')
 }
 
 main().catch(error => {

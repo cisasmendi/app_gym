@@ -1,36 +1,13 @@
-import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
-import { extname, resolve } from 'node:path'
 import { defineConfig } from 'vite'
-import { svelte } from '@sveltejs/vite-plugin-svelte'
+import { sveltekit } from '@sveltejs/kit/vite'
+import adapter from '@sveltejs/adapter-node'
 
-const MEDIA = resolve(import.meta.dirname, '..', 'catalogue', 'media')
-const TYPES = { '.webp': 'image/webp', '.mp4': 'video/mp4' }
-
-const media = () => ({
-  name: 'catalogue-media',
-  configureServer (server) {
-    server.middlewares.use('/exercise-media', serveMedia)
-  },
-  configurePreviewServer (server) {
-    server.middlewares.use('/exercise-media', serveMedia)
-  },
-})
-
-function serveMedia (req, res, next) {
-  const path = decodeURIComponent((req.url || '').split('?')[0])
-  const file = resolve(MEDIA, '.' + path)
-  if (!file.startsWith(MEDIA) || !TYPES[extname(file)]) return next()
-  stat(file).then(info => {
-    if (!info.isFile()) return next()
-    res.setHeader('Content-Type', TYPES[extname(file)])
-    res.setHeader('Content-Length', info.size)
-    res.setHeader('Cache-Control', 'public, max-age=3600')
-    createReadStream(file).pipe(res)
-  }).catch(() => next())
-}
-
+// Exercise media is served by the /exercise-media route (real files when MEDIA_DIR exists,
+// a local placeholder otherwise), so no Vite middleware is needed here.
 export default defineConfig({
-  plugins: [svelte(), media()],
+  plugins: [
+    // In SvelteKit 3 the app config lives here, not in svelte.config.js.
+    sveltekit({ adapter: adapter() }),
+  ],
   build: { target: 'es2022' },
 })
