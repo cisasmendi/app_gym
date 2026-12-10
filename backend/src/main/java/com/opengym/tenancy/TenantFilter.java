@@ -2,7 +2,6 @@ package com.opengym.tenancy;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -65,18 +64,17 @@ public class TenantFilter extends OncePerRequestFilter {
         try {
             if (gymMatcher.matches()) {
                 long gymId = Long.parseLong(gymMatcher.group(1));
-                String role = roleForGym(jwt, gymId);
-                if (role == null && ownsGym(jwt, gymId)) {
-                    role = "OWNER";
-                }
+                Long ownerId = ownerIdOfGym(gymId);
+                boolean owner = ownerId != null && isOwnerUser(userId, ownerId);
+                String role = owner ? "OWNER" : roleForGym(userId, gymId);
                 if (role == null) {
                     forbidden(response);
                     return;
                 }
-                TenantContext.set(new TenantContext.Tenant(userId, ownerOfGym(jwt, gymId), gymId, role));
+                TenantContext.set(new TenantContext.Tenant(userId, owner ? ownerId : null, gymId, role));
             } else {
                 long ownerId = Long.parseLong(ownerMatcher.group(1));
-                if (!ownsOwner(jwt, ownerId)) {
+                if (!isOwnerUser(userId, ownerId)) {
                     forbidden(response);
                     return;
                 }
@@ -88,43 +86,30 @@ public class TenantFilter extends OncePerRequestFilter {
         }
     }
 
-    private String roleForGym(Jwt jwt, long gymId) {
-        for (Map<String, Object> entry : jwtService.gyms(jwt)) {
-            Object id = entry.get("gymId");
-            if (id instanceof Number number && number.longValue() == gymId) {
-                Object role = entry.get("role");
-                return role == null ? null : role.toString();
-            }
+    /** Rol efectivo revalidado contra gym_users en cada request (plan 6.2). */
+    private String roleForGym(Long userId, long gymId) {
+        if (userId == null) {
+            return null;
         }
-        return null;
+        List<String> roles = jdbc.queryForList(
+                "select role from gym_users where gym_id = ? and user_id = ? and active = 1 order by id limit 1",
+                String.class, gymId, userId);
+        return roles.isEmpty() ? null : roles.get(0);
     }
 
-    private boolean ownsOwner(Jwt jwt, long ownerId) {
-        List<Long> owners = jwt.getClaim("owners");
-        if (owners == null) {
+    private boolean isOwnerUser(Long userId, long ownerId) {
+        if (userId == null) {
             return false;
         }
-        for (Long owner : owners) {
-            if (owner != null && owner == ownerId) {
-                return true;
-            }
-        }
-        return false;
+        Integer count = jdbc.queryForObject(
+                "select count(*) from owner_users where owner_id = ? and user_id = ?",
+                Integer.class, ownerId, userId);
+        return count != null && count > 0;
     }
 
     private Long ownerIdOfGym(long gymId) {
         List<Long> rows = jdbc.queryForList("select owner_id from gyms where id = ?", Long.class, gymId);
         return rows.isEmpty() ? null : rows.get(0);
-    }
-
-    private boolean ownsGym(Jwt jwt, long gymId) {
-        Long ownerId = ownerIdOfGym(gymId);
-        return ownerId != null && ownsOwner(jwt, ownerId);
-    }
-
-    private Long ownerOfGym(Jwt jwt, long gymId) {
-        Long ownerId = ownerIdOfGym(gymId);
-        return ownerId != null && ownsOwner(jwt, ownerId) ? ownerId : null;
     }
 
     private void forbidden(HttpServletResponse response) throws IOException {

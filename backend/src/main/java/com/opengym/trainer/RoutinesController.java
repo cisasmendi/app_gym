@@ -375,6 +375,201 @@ public class RoutinesController {
         return Map.of("ok", true, "id", id);
     }
 
+    public record NewDayRequest(String label, String focus, Integer position) {
+    }
+
+    public record SetRequest(Long routineItemId, Integer setNumber, Integer reps, Double weightKg, Double rpe,
+            Boolean done) {
+    }
+
+    @GetMapping("/trainers")
+    public Map<String, Object> trainers() {
+        long gymId = TenantContext.requireGymId();
+        return Map.of("items", jdbc.query("""
+                select gu.user_id, u.email, u.first_name, u.last_name, gu.active, gu.created_at
+                from gym_users gu join users u on u.id = gu.user_id
+                where gu.gym_id = ? and gu.role = 'TRAINER'
+                order by u.last_name, u.first_name""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("userId", rs.getLong("user_id"));
+                    row.put("email", rs.getString("email"));
+                    row.put("firstName", rs.getString("first_name"));
+                    row.put("lastName", rs.getString("last_name"));
+                    row.put("active", rs.getInt("active") == 1);
+                    row.put("since", rs.getString("created_at"));
+                    return row;
+                }, gymId));
+    }
+
+    @PostMapping("/routines/{id}/days")
+    @Transactional
+    public Map<String, Object> addDay(@PathVariable("id") long id, @RequestBody NewDayRequest request) {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
+        long gymId = TenantContext.requireGymId();
+        findRoutine(gymId, id);
+        if (request == null || request.label() == null || request.label().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El día necesita un label");
+        }
+        Integer max = jdbc.queryForObject(
+                "select coalesce(max(position), -1) from routine_days where routine_id = ?", Integer.class, id);
+        int position = request.position() != null ? request.position() : (max == null ? 0 : max + 1);
+        var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(connection -> {
+            var ps = connection.prepareStatement(
+                    "insert into routine_days (routine_id, position, label, focus) values (?, ?, ?, ?)",
+                    new String[] { "id" });
+            ps.setLong(1, id);
+            ps.setInt(2, position);
+            ps.setString(3, request.label().trim());
+            ps.setString(4, request.focus());
+            return ps;
+        }, keys);
+        long dayId = keys.getKey() == null ? -1 : keys.getKey().longValue();
+        jdbc.update("update routines set updated_at = ? where id = ?", Dates.now(), id);
+        return Map.of("dayId", dayId, "position", position);
+    }
+
+    @PostMapping("/routine-days/{dayId}/items")
+    @Transactional
+    public Map<String, Object> addItem(@PathVariable("dayId") long dayId, @RequestBody ItemRequest request) {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
+        long gymId = TenantContext.requireGymId();
+        List<Long> routineIds = jdbc.queryForList(
+                "select routine_id from routine_days where id = ?", Long.class, dayId);
+        if (routineIds.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Día inexistente");
+        }
+        long routineId = routineIds.get(0);
+        findRoutine(gymId, routineId);
+        requireGymExercise(gymId, request == null ? null : request.gymExerciseId());
+
+        Integer max = jdbc.queryForObject(
+                "select coalesce(max(position), -1) from routine_items where routine_day_id = ?",
+                Integer.class, dayId);
+        int position = max == null ? 0 : max + 1;
+        var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(connection -> {
+            var ps = connection.prepareStatement("""
+                    insert into routine_items (routine_day_id, position, gym_exercise_id, sets, reps,
+                       rest_seconds, load_note, tempo, rpe, notes)
+                    values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", new String[] { "id" });
+            ps.setLong(1, dayId);
+            ps.setInt(2, position);
+            ps.setLong(3, request.gymExerciseId());
+            ps.setObject(4, request.sets());
+            ps.setString(5, request.reps());
+            ps.setObject(6, request.restSeconds());
+            ps.setString(7, request.loadNote());
+            ps.setString(8, request.tempo());
+            ps.setString(9, request.rpe());
+            ps.setString(10, request.notes());
+            return ps;
+        }, keys);
+        long itemId = keys.getKey() == null ? -1 : keys.getKey().longValue();
+        return Map.of("itemId", itemId, "position", position);
+    }
+
+    @PostMapping("/workout-sessions/{id}/sets")
+    @Transactional
+    public Map<String, Object> addSet(@PathVariable("id") long id, @RequestBody SetRequest request) {
+        long gymId = TenantContext.requireGymId();
+        Long actor = TenantContext.requireUserId();
+        if (request == null || request.setNumber() == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "setNumber es obligatorio");
+        }
+        List<Long> socioIds = jdbc.queryForList(
+                "select socio_user_id from workout_sessions where gym_id = ? and id = ?",
+                Long.class, gymId, id);
+        if (socioIds.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Sesión inexistente");
+        }
+        if ("SOCIO".equals(TenantContext.role()) && !socioIds.get(0).equals(actor)) {
+            throw new TenantContext.ForbiddenException("La sesión pertenece a otro socio");
+        }
+        if (request.routineItemId() != null) {
+            Integer belongs = jdbc.queryForObject("""
+                    select count(*) from routine_items ri
+                    join routine_days rd on rd.id = ri.routine_day_id
+                    join routines r on r.id = rd.routine_id
+                    where ri.id = ? and r.gym_id = ?""",
+                    Integer.class, request.routineItemId(), gymId);
+            if (belongs == null || belongs == 0) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El ítem no pertenece a la sede");
+            }
+        }
+        var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(connection -> {
+            var ps = connection.prepareStatement("""
+                    insert into workout_sets (session_id, routine_item_id, set_number, reps, weight_kg, rpe, done)
+                    values (?, ?, ?, ?, ?, ?, ?)""", new String[] { "id" });
+            ps.setLong(1, id);
+            if (request.routineItemId() == null) {
+                ps.setNull(2, java.sql.Types.INTEGER);
+            } else {
+                ps.setLong(2, request.routineItemId());
+            }
+            ps.setInt(3, request.setNumber());
+            ps.setObject(4, request.reps());
+            ps.setObject(5, request.weightKg());
+            ps.setObject(6, request.rpe());
+            ps.setInt(7, request.done() != null && request.done() ? 1 : 0);
+            return ps;
+        }, keys);
+        long setId = keys.getKey() == null ? -1 : keys.getKey().longValue();
+        return Map.of("setId", setId);
+    }
+
+    @GetMapping("/socios/{userId}/progress")
+    public Map<String, Object> progress(@PathVariable("userId") long userId) {
+        long gymId = TenantContext.requireGymId();
+        Long actor = TenantContext.requireUserId();
+        if ("SOCIO".equals(TenantContext.role()) && userId != actor) {
+            throw new TenantContext.ForbiddenException("Progreso de otro socio");
+        }
+        int sessions = count("select count(*) from workout_sessions where gym_id = ? and socio_user_id = ?",
+                gymId, userId);
+        int finished = count(
+                "select count(*) from workout_sessions where gym_id = ? and socio_user_id = ? and finished_at is not null",
+                gymId, userId);
+        int sets = count("""
+                select count(*) from workout_sets ws join workout_sessions s on s.id = ws.session_id
+                where s.gym_id = ? and s.socio_user_id = ?""", gymId, userId);
+        int doneSets = count("""
+                select count(*) from workout_sets ws join workout_sessions s on s.id = ws.session_id
+                where s.gym_id = ? and s.socio_user_id = ? and ws.done = 1""", gymId, userId);
+        Double volume = jdbc.queryForObject("""
+                select coalesce(sum(ws.weight_kg * ws.reps), 0) from workout_sets ws
+                join workout_sessions s on s.id = ws.session_id
+                where s.gym_id = ? and s.socio_user_id = ? and ws.done = 1""",
+                Double.class, gymId, userId);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("socioUserId", userId);
+        body.put("sessions", sessions);
+        body.put("finishedSessions", finished);
+        body.put("sets", sets);
+        body.put("doneSets", doneSets);
+        body.put("volumeKg", volume == null ? 0.0 : Math.round(volume * 10.0) / 10.0);
+        body.put("recentSessions", jdbc.query("""
+                select id, started_at, finished_at, notes from workout_sessions
+                where gym_id = ? and socio_user_id = ? order by started_at desc limit 10""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("startedAt", rs.getString("started_at"));
+                    row.put("finishedAt", rs.getString("finished_at"));
+                    row.put("notes", rs.getString("notes"));
+                    return row;
+                }, gymId, userId));
+        return body;
+    }
+
+    private int count(String sql, Object... args) {
+        Integer value = jdbc.queryForObject(sql, Integer.class, args);
+        return value == null ? 0 : value;
+    }
+
     // --------------------------------------------------------------- helpers
 
     private Map<String, Object> findRoutine(long gymId, long id) {

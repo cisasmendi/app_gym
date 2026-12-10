@@ -216,4 +216,32 @@ public class GymUsersController {
         }
         return Map.of("ok", true, "userId", userId);
     }
+
+    @PostMapping("/{userId}/activate")
+    public Map<String, Object> activate(@PathVariable("userId") Long userId) {
+        return setActive(userId, true);
+    }
+
+    @PostMapping("/{userId}/deactivate")
+    public Map<String, Object> deactivate(@PathVariable("userId") Long userId) {
+        return setActive(userId, false);
+    }
+
+    private Map<String, Object> setActive(Long userId, boolean active) {
+        TenantContext.requireRole("ADMIN", "MANAGER");
+        long gymId = TenantContext.requireGymId();
+        Integer exists = jdbc.queryForObject(
+                "select count(*) from gym_users where gym_id = ? and user_id = ?", Integer.class, gymId, userId);
+        if (exists == null || exists == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Usuario no pertenece a la sede");
+        }
+        jdbc.update("""
+                update gym_users set active = ?, status = ?, version = version + 1
+                where gym_id = ? and user_id = ?""",
+                active ? 1 : 0, active ? "active" : "inactive", gymId, userId);
+        jdbc.update("insert into audit_log (gym_id, user_id, action, entity, entity_id, at) values (?, ?, ?, ?, ?, ?)",
+                gymId, TenantContext.requireUserId(), active ? "user.activate" : "user.deactivate",
+                "user", String.valueOf(userId), Dates.now());
+        return Map.of("ok", true, "userId", userId, "active", active);
+    }
 }

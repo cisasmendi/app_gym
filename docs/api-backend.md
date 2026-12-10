@@ -12,7 +12,7 @@ JWT HS256, access token 15 min, refresh opaco 30 días (solo se persiste su SHA-
 
 | Endpoint | Método | Auth | Descripción |
 |---|---|---|---|
-| `/api/v1/auth/login` | POST | público | Email + password. Bloqueo a los 5 intentos fallidos por 15 min. |
+| `/api/v1/auth/login` | POST | público | Email completo **o username** (local-part sin `@`). Bloqueo a los 5 intentos fallidos por 15 min. |
 | `/api/v1/auth/refresh` | POST | público | Rota el refresh token. Reutilizar uno revocado revoca *todas* las sesiones del usuario. |
 | `/api/v1/auth/logout` | POST | público | Revoca el refresh recibido. |
 | `/api/v1/auth/me` | GET | Bearer | Perfil + claims `owners`/`gyms`. |
@@ -53,6 +53,7 @@ Errores: `{"error":"invalid_credentials","message":"..."}` con 401; `locked` con
   - `owners`: lista de owner ids del usuario (`owner_users`).
   - `gyms`: `[{ "gymId": 1, "role": "SOCIO" }]` desde `gym_users` activos.
 - Si el usuario no tiene claim del gym pero **es dueño** de su owner, entra con rol `OWNER` (acceso total dentro de sus sedes). Gym ajeno o inexistente → 403.
+- El rol efectivo y la pertenencia se **revalidan contra `gym_users`/`owner_users` en cada request** (§6.2), no solo con los claims del access token: desactivar a un usuario corta el acceso de inmediato (403) sin esperar el refresh.
 - El `gym_id`/`owner_id` nunca se toma del body: sale del path validado (`TenantContext`).
 
 Roles de sede: `ADMIN`, `MANAGER`, `TRAINER`, `SOCIO` (+ `OWNER` transversal).
@@ -243,6 +244,7 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 | `GET /api/v1/gyms/{gymId}/reports/income?from=&to=` | Total aprobado + desglose por método |
 | `GET /api/v1/gyms/{gymId}/reports/expenses?from=&to=` | Total + desglose por categoría |
 | `GET /api/v1/gyms/{gymId}/reports/dashboard` | Socios, membresías activas/por vencer/vencidas, adentro ahora, ingresos día/mes, gastos mes, caja abierta, últimos 10 pagos |
+| `GET /api/v1/gyms/{gymId}/reports/attendance?from=&to=` | Visitas totales, adentro ahora, desglose por día y por método |
 
 `from`/`to` aceptan `YYYY-MM-DD` o ISO completo; default = mes en curso.
 
@@ -255,6 +257,8 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 | `/api/v1/gyms/{gymId}/users?role=&q=&active=` | GET | sede | Lista con rol y estado |
 | `/api/v1/gyms/{gymId}/users` | POST | ADMIN/MANAGER | Crea usuario global + vínculo. Roles permitidos: `SOCIO`, `TRAINER`, `MANAGER`. Password mínimo 8. 409 si email/DNI ya está en la sede |
 | `/api/v1/gyms/{gymId}/users/{userId}` | PATCH | ADMIN/MANAGER/TRAINER | Edita datos, `status`, `active`, `dni` |
+| `/api/v1/gyms/{gymId}/users/{userId}/activate` | POST | ADMIN/MANAGER | Reactiva el vínculo en la sede (efecto inmediato) |
+| `/api/v1/gyms/{gymId}/users/{userId}/deactivate` | POST | ADMIN/MANAGER | Desactiva el vínculo; el acceso a la sede pasa a 403 al instante |
 
 Si el email ya existe como usuario global, se reutiliza la identidad y solo se agrega el vínculo a la sede (multi-gym).
 
@@ -264,13 +268,18 @@ Si el email ya existe como usuario global, se reutiliza la identidad y solo se a
 
 | Endpoint | Método | Roles | Descripción |
 |---|---|---|---|
+| `/api/v1/gyms/{gymId}/trainers` | GET | sede | Lista trainers de la sede |
 | `/api/v1/gyms/{gymId}/trainer-assignments?trainerUserId=&active=` | GET | sede | Asignaciones trainer→socio |
 | `/api/v1/gyms/{gymId}/trainer-assignments` | POST | ADMIN/MANAGER/TRAINER | `{trainerUserId, socioUserId, active}`; valida roles en la sede |
 | `/api/v1/gyms/{gymId}/routines?socioUserId=&status=` | GET | sede | SOCIO ve solo las suyas |
 | `/api/v1/gyms/{gymId}/routines/{id}` | GET | sede | Rutina con días e ítems (nombre resuelto del inventario) |
 | `/api/v1/gyms/{gymId}/routines` | POST | ADMIN/MANAGER/TRAINER | Crea rutina + días + ítems en una transacción |
 | `/api/v1/gyms/{gymId}/routines/{id}` | PUT | ADMIN/MANAGER/TRAINER | Update parcial; si viene `days`, reemplaza días/ítems |
+| `/api/v1/gyms/{gymId}/routines/{id}/days` | POST | ADMIN/MANAGER/TRAINER | Agrega un día `{label, focus?, position?}` → `{dayId, position}` |
+| `/api/v1/gyms/{gymId}/routine-days/{dayId}/items` | POST | ADMIN/MANAGER/TRAINER | Agrega ítem al día; valida ejercicio disponible de la sede → `{itemId, position}` |
+| `/api/v1/gyms/{gymId}/socios/{userId}/progress` | GET | sede | Sesiones, series, series hechas y volumen (kg·reps) del socio; SOCIO solo el suyo |
 | `/api/v1/gyms/{gymId}/workout-sessions` | POST | SOCIO (propias) / staff | `{routineDayId?, notes?}` |
+| `/api/v1/gyms/{gymId}/workout-sessions/{id}/sets` | POST | SOCIO (propias) / staff | `{routineItemId?, setNumber, reps?, weightKg?, rpe?, done?}` → `{setId}` |
 | `/api/v1/gyms/{gymId}/workout-sessions/{id}/finish` | POST | SOCIO (propias) / staff | `{notes?}` |
 
 ```json
@@ -387,7 +396,6 @@ node scripts/export-catalog.mjs [ruta/app.db]
 1. Webhook MP sin validación de firma/IPN y sin OAuth `code → token`.
 2. Facturación SaaS: solo endpoints; falta job de cobro/renovación.
 3. Acceso facial: se registra el método, sin matching biométrico.
-4. Revalidación de roles contra `gym_users` en cada request (hoy se confía en los claims del access token hasta que expira, ≤15 min).
-5. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
-6. Reportes: falta serie temporal, export CSV y cierre contable mensual.
-7. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
+4. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
+5. Reportes: falta serie temporal, export CSV y cierre contable mensual.
+6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.

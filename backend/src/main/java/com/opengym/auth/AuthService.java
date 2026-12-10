@@ -99,10 +99,16 @@ public class AuthService {
     }
 
     @Transactional(noRollbackFor = AuthException.class)
-    public Session login(String email, String password, String device) {
-        User user = userRepository.findByEmailIgnoreCase(email)
-                .orElseThrow(() -> new AuthException("invalid_credentials", HttpStatus.UNAUTHORIZED,
-                        "Email o contraseña incorrectos"));
+    public Session login(String identifier, String password, String device) {
+        // Plan 6.1: puede ser email completo o el local-part (username sin dominio).
+        String login = identifier == null ? "" : identifier.trim();
+        User user = login.contains("@")
+                ? userRepository.findByEmailIgnoreCase(login).orElse(null)
+                : userRepository.findFirstByEmailStartingWithIgnoreCase(login + "@").orElse(null);
+        if (user == null) {
+            throw new AuthException("invalid_credentials", HttpStatus.UNAUTHORIZED,
+                    "Email o contraseña incorrectos");
+        }
 
         Instant now = Instant.now();
         if (user.getLockedUntil() != null && now.isBefore(Instant.parse(user.getLockedUntil()))) {

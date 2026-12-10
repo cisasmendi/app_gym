@@ -412,3 +412,90 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 2. **Reconocimiento facial**: sigue fuera de alcance. Se mantienen `user_photos`, el consentimiento y el ingreso manual; el matching biométrico se definirá aparte.
 3. **Modo offline del control de acceso**: fuera de alcance en esta versión.
 4. **Reportes exportables**: alcance y formato se definen en F7.
+
+---
+
+## 16. Estado de implementación (actualizado 2026-12-10)
+
+> Documento de continuidad. Refleja lo que **realmente** existe en el repo, no el objetivo.
+
+### 16.1 Resumen por fase
+
+| Fase | Estado | Detalle |
+|---|---|---|
+| F0 esqueleto backend | ✅ hecho | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). |
+| F1 dominio núcleo | ✅ hecho | Auth (login/refresh rotativo/logout/lockout), usuarios+`gym_users`, planes, membresías, pagos, caja, acceso/asistencia, gastos/recurrentes/categorías, reportes, auditoría. |
+| F2 backoffice BFF | 🔶 ~10% | **Solo auth** migrado al backend (`api.js` + `auth.js`). El resto de rutas sigue leyendo la SQLite local. |
+| F3 app_movile | ❌ sin empezar | Sigue siendo el clon original SvelteKit+SQLite. Sin SPA ni Capacitor. |
+| F4 inventario+media | 🔶 backend ✅ / UI ❌ | `GymExerciseController` + `MediaController` (5/50 MB, Range 206, borrado admin) listos. Falta picker+upload en backoffice y móvil. |
+| F5 trainer/rutinas | 🔶 backend ✅ / UI ❌ | Endpoints completos (ver §16.3). Faltan pantallas de trainer y `/rutina` del socio. |
+| F6 MP + SaaS | 🔶 parcial | Conexión cifrada AES-GCM, preferencia real, webhook idempotente por `paymentId`. **Falta** firma de webhook y OAuth `code→token`. Suscripción SaaS: endpoints, sin job de cobro. |
+| F7 Postgres/S3/reportes/emails/2FA | ❌ | Pendiente. |
+
+### 16.2 Backend — 15 controladores
+
+`Auth`, `Catalog`, `Media`, `GymExercise`, `Billing`, `Attendance`, `CashShift`, `Expenses`, `Reports`, `Gym`, `GymUsers`, `Routines`, `MercadoPago`, `Saas`, `Owners`.
+
+**Cerrado en la última iteración (2026-12-10):**
+- Login por **email o username** (`AuthService.login`: si no trae `@`, matchea el local-part del email).
+- **Revalidación de rol y pertenencia en cada request** contra `gym_users`/`owner_users` en `TenantFilter` (ya no confía solo en claims). Desactivar un usuario corta el acceso al instante (401→403 según token, probado 403).
+- Endpoints agregados: `GET /gyms/{id}/trainers`, `POST /gyms/{id}/routines/{id}/days`, `POST /gyms/{id}/routine-days/{id}/items`, `POST /gyms/{id}/workout-sessions/{id}/sets`, `GET /gyms/{id}/socios/{id}/progress`, `POST /gyms/{id}/users/{id}/activate|deactivate`, `GET /gyms/{id}/reports/attendance`.
+
+**Pendientes backend:**
+- MP: verificar firma/IPN del webhook y hacer OAuth `code→token` real (hoy `accessToken` se carga a mano).
+- SaaS: job de facturación/renovación y webhook `/webhooks/saas`.
+- Exponer `audit_log`.
+- Endpoints de media de socio (`face`/`profile`) cableados a `gym_users.photo_asset_id`.
+- `docs/api-backend.md` es el contrato vivo; mantenerlo sincronizado.
+
+### 16.3 app_backoffice — qué falta para cerrar F2
+
+Ya migrado (mantiene la superficie de exports de `auth.js`, así las rutas compilan):
+- `src/lib/server/api.js` — `backendFetch(path, {method, token, body})` a `BACKEND_URL/api/v1`.
+- `src/lib/server/auth.js` — `authenticate()` async → `/auth/login` + `/auth/me`, y **refleja** el usuario en la SQLite local por email (`mirrorUser`). Rol: OWNER/ADMIN→`admin`, MANAGER→`manager`, SOCIO→`socio`, TRAINER→`socio` (temporal).
+- `login/+page.server.js` — `await authenticate(...)`.
+- `.env` / `.env.example` — `BACKEND_URL=http://localhost:8080`.
+
+Todavía en SQLite local (a reemplazar por `backendFetch`):
+- `src/lib/server/gym.js` (799 líneas, ~60 `getDb()`) → `/gyms/{id}/...`.
+- `src/lib/server/catalog.js` → `/api/v1/catalog/...`.
+- `src/lib/server/media.js`, `uploads.js`, `media/` y rutas `exercise-media/`, `uploads/` → `/api/v1/media/{assetId}`.
+- `src/lib/server/db.js`, `schema.js` → borrar al terminar.
+- Rutas `/socio/*` del backoffice → eliminar según §12.
+- Falta: selector de sede en layout, área `/owner` (sedes+MP+SaaS), `/admin/inventario` con upload de foto/video.
+- Hooks BFF: hoy guarda sesión propia (`sid`, 8h); al migrar datos debe guardar access+refresh en cookie `httpOnly` y refrescar contra `/auth/refresh`. El browser nunca debe ver el JWT.
+
+### 16.4 app_movile — sin tocar
+
+Toda F3: `adapter-static` + `ssr=false`, `src/lib/api/` con refresh transparente, stores/guards, caché de catálogo en IndexedDB, `/trainer` (mis socios, inventario, editor de rutina, sesiones), `/rutina` del socio (series reps/kg/RPE), Capacitor (cámara, push, deep links).
+
+### 16.5 Cómo correr y verificar (dev)
+
+```powershell
+# Backend (JDK 25 por env; Maven no está en PATH)
+$env:JAVA_HOME='C:\Program Files\Java\jdk-25.0.5.0.2'
+cd backend; .\mvnw.cmd -B -DskipTests package
+java -jar target\backend-0.1.0.jar   # 8080; seeding del catálogo tarda ~30-45s
+# Spec: http://localhost:8080/v3/api-docs
+
+# Backoffice
+cd app_backoffice
+npm run build          # valida imports/compilación
+npm run db:seed        # datos locales para las rutas aún no migradas
+node build             # o npm run dev
+```
+
+Smoke scripts (en `%TEMP%\opencode\`): `auth-smoke.ps1`, `catalog-smoke.ps1`, `media-inventory-smoke.ps1`, `billing-smoke.ps1`, `full-smoke.ps1`, `backend-gaps-smoke.ps1`, `backoffice-auth-smoke.mjs`.
+
+Credenciales demo (gym 1, owner 1, password `Demo1234!`): `owner@`, `admin@`, `manager@`, `trainer@`, `socio@demo.gym`. IDs backend: owner=1, admin=2, manager=3, trainer=4, socio=5.
+
+### 16.6 Estado git
+
+`backend/`, `app_backoffice/`, `app_movile/` siguen **sin commit de baseline**. Antes de F2 conviene un commit de arranque para poder revisar diffs por fase.
+
+### 16.7 Próximos pasos (en orden)
+
+1. **F2**: portar `gym.js` a `backendFetch` manteniendo firmas (o rutas de a una), luego borrar `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y las rutas `exercise-media`/`uploads`/`socio`. Añadir selector de sede + `/owner` + inventario con media.
+2. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.
+3. **F6**: firma de webhook MP + OAuth `code→token` + job SaaS.
+4. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.

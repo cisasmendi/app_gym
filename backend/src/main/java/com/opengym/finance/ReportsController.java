@@ -148,6 +148,43 @@ public class ReportsController {
         return body;
     }
 
+    @GetMapping("/attendance")
+    public Map<String, Object> attendance(
+            @RequestParam(name = "from", required = false) String from,
+            @RequestParam(name = "to", required = false) String to) {
+
+        long gymId = TenantContext.requireGymId();
+        String[] range = resolveRange(from, to);
+
+        List<Map<String, Object>> byDay = jdbc.query("""
+                select substr(check_in_at, 1, 10) as day, count(*) as qty
+                from attendance where gym_id = ? and check_in_at >= ? and check_in_at <= ?
+                group by day order by day""",
+                (rs, i) -> Map.of("day", rs.getString("day"), "count", rs.getLong("qty")),
+                gymId, range[0], range[1]);
+
+        List<Map<String, Object>> byMethod = jdbc.query("""
+                select method_in as method, count(*) as qty
+                from attendance where gym_id = ? and check_in_at >= ? and check_in_at <= ?
+                group by method_in order by qty desc""",
+                (rs, i) -> Map.of("method", rs.getString("method"), "count", rs.getLong("qty")),
+                gymId, range[0], range[1]);
+
+        int total = count(
+                "select count(*) from attendance where gym_id = ? and check_in_at >= ? and check_in_at <= ?",
+                gymId, range[0], range[1]);
+        int inside = count("select count(*) from attendance where gym_id = ? and check_out_at is null", gymId);
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("from", range[0]);
+        body.put("to", range[1]);
+        body.put("total", total);
+        body.put("inside", inside);
+        body.put("byDay", byDay);
+        body.put("byMethod", byMethod);
+        return body;
+    }
+
     private int count(String sql, Object... args) {
         Integer value = jdbc.queryForObject(sql, Integer.class, args);
         return value == null ? 0 : value;
