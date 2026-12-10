@@ -1,0 +1,165 @@
+package com.opengym.finance;
+
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import com.opengym.tenancy.TenantContext;
+import com.opengym.util.Dates;
+
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
+
+/** Caja de la sede: una caja abierta a la vez; cierra contra lo contado. */
+@RestController
+@RequestMapping("/api/v1/gyms/{gymId}/cash-shifts")
+public class CashShiftController {
+
+    public record OpenRequest(Long openingCents) {
+    }
+
+    public record CloseRequest(Long countedCents, String notes) {
+    }
+
+    private final JdbcTemplate jdbc;
+
+    public CashShiftController(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @GetMapping("/current")
+    public Map<String, Object> current() {
+        long gymId = TenantContext.requireGymId();
+        List<Map<String, Object>> rows = jdbc.query("""
+                select id, manager_id, opened_at, opening_cents from cash_shifts
+                where gym_id = ? and status = 'open' order by opened_at desc limit 1""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("managerId", rs.getLong("manager_id"));
+                    row.put("openedAt", rs.getString("opened_at"));
+                    row.put("openingCents", rs.getLong("opening_cents"));
+                    return row;
+                }, gymId);
+        if (rows.isEmpty()) {
+            return Map.of("open", false);
+        }
+        Map<String, Object> shift = rows.get(0);
+        shift.put("open", true);
+        shift.putAll(summary(gymId, ((Number) shift.get("id")).longValue()));
+        return shift;
+    }
+
+    @PostMapping("/open")
+    @Transactional
+    public Map<String, Object> open(@RequestBody(required = false) OpenRequest request) {
+        TenantContext.requireRole("ADMIN", "MANAGER");
+        long gymId = TenantContext.requireGymId();
+        Integer open = jdbc.queryForObject(
+                "select count(*) from cash_shifts where gym_id = ? and status = 'open'", Integer.class, gymId);
+        if (open != null && open > 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Ya hay una caja abierta en esta sede");
+        }
+        long opening = request == null || request.openingCents() == null ? 0 : request.openingCents();
+        var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
+        jdbc.update(connection -> {
+            var ps = connection.prepareStatement("""
+                    insert into cash_shifts (gym_id, manager_id, opened_at, opening_cents, status)
+                    values (?, ?, ?, ?, 'open')""", new String[] { "id" });
+            ps.setLong(1, gymId);
+            ps.setLong(2, TenantContext.requireUserId());
+            ps.setString(3, Dates.now());
+            ps.setLong(4, opening);
+            return ps;
+        }, keys);
+        long id = keys.getKey() == null ? -1 : keys.getKey().longValue();
+        return jdbc.queryForMap("select id, opened_at, opening_cents, status from cash_shifts where id = ?", id);
+    }
+
+    @PostMapping("/{id}/close")
+    @Transactional
+    public Map<String, Object> close(@PathVariable("id") long id, @RequestBody CloseRequest request) {
+        TenantContext.requireRole("ADMIN", "MANAGER");
+        long gymId = TenantContext.requireGymId();
+        if (request == null || request.countedCents() == null || request.countedCents() < 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El monto contado es obligatorio");
+        }
+        Integer exists = jdbc.queryForObject(
+                "select count(*) from cash_shifts where gym_id = ? and id = ? and status = 'open'",
+                Integer.class, gymId, id);
+        if (exists == null || exists == 0) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Caja abierta inexistente");
+        }
+        Map<String, Object> totals = summary(gymId, id);
+        long expected = ((Number) totals.get("expectedCents")).longValue();
+        long difference = request.countedCents() - expected;
+        jdbc.update("""
+                update cash_shifts set closed_at = ?, counted_cents = ?, expected_cents = ?, difference_cents = ?,
+                  status = 'closed', notes = coalesce(?, notes), version = version + 1
+                where gym_id = ? and id = ?""",
+                Dates.now(), request.countedCents(), expected, difference, request.notes(), gymId, id);
+        jdbc.update("insert into audit_log (gym_id, user_id, action, entity, entity_id, at) values (?, ?, ?, ?, ?, ?)",
+                gymId, TenantContext.requireUserId(), "cash.close", "cash_shift", String.valueOf(id), Dates.now());
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("id", id);
+        result.put("expectedCents", expected);
+        result.put("countedCents", request.countedCents());
+        result.put("differenceCents", difference);
+        return result;
+    }
+
+    @GetMapping("/{id}")
+    public Map<String, Object> detail(@PathVariable("id") long id) {
+        long gymId = TenantContext.requireGymId();
+        List<Map<String, Object>> rows = jdbc.query("""
+                select id, manager_id, opened_at, closed_at, opening_cents, counted_cents, expected_cents,
+                       difference_cents, status, notes
+                from cash_shifts where gym_id = ? and id = ?""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("managerId", rs.getLong("manager_id"));
+                    row.put("openedAt", rs.getString("opened_at"));
+                    row.put("closedAt", rs.getString("closed_at"));
+                    row.put("openingCents", rs.getLong("opening_cents"));
+                    row.put("countedCents", rs.getObject("counted_cents"));
+                    row.put("expectedCents", rs.getObject("expected_cents"));
+                    row.put("differenceCents", rs.getObject("difference_cents"));
+                    row.put("status", rs.getString("status"));
+                    row.put("notes", rs.getString("notes"));
+                    return row;
+                }, gymId, id);
+        if (rows.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Caja inexistente");
+        }
+        return rows.get(0);
+    }
+
+    private Map<String, Object> summary(long gymId, long shiftId) {
+        Map<String, Object> shift = jdbc.queryForMap(
+                "select opening_cents, opened_at, closed_at from cash_shifts where gym_id = ? and id = ?",
+                gymId, shiftId);
+        long cashIn = jdbc.queryForObject("""
+                select coalesce(sum(amount_cents), 0) from payments
+                where gym_id = ? and shift_id = ? and method = 'cash' and status = 'approved'""",
+                Long.class, gymId, shiftId);
+        long otherIn = jdbc.queryForObject("""
+                select coalesce(sum(amount_cents), 0) from payments
+                where gym_id = ? and shift_id = ? and method <> 'cash' and status = 'approved'""",
+                Long.class, gymId, shiftId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("cashInCents", cashIn);
+        result.put("otherInCents", otherIn);
+        result.put("expectedCents", ((Number) shift.get("opening_cents")).longValue() + cashIn);
+        return result;
+    }
+}

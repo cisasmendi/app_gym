@@ -1,0 +1,393 @@
+# Backend openGym — contrato de API (v1)
+
+Estado: implementado y verificado con smoke tests end-to-end.
+Base: `http://localhost:8080`, prefijo `/api/v1`.
+Spec vivo: `GET /v3/api-docs` (Swagger UI en `/swagger-ui.html`).
+
+---
+
+## 1. Autenticación
+
+JWT HS256, access token 15 min, refresh opaco 30 días (solo se persiste su SHA-256).
+
+| Endpoint | Método | Auth | Descripción |
+|---|---|---|---|
+| `/api/v1/auth/login` | POST | público | Email + password. Bloqueo a los 5 intentos fallidos por 15 min. |
+| `/api/v1/auth/refresh` | POST | público | Rota el refresh token. Reutilizar uno revocado revoca *todas* las sesiones del usuario. |
+| `/api/v1/auth/logout` | POST | público | Revoca el refresh recibido. |
+| `/api/v1/auth/me` | GET | Bearer | Perfil + claims `owners`/`gyms`. |
+
+### Clientes
+
+- **Backoffice (BFF)**: sin header. El refresh viaja en cookie `og_refresh` (`HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`, `Secure` si el request es HTTPS). El body del login no incluye el refresh.
+- **Móvil**: header `X-Client: mobile`. El refresh se devuelve en el body y para logout se manda en `X-Refresh-Token`.
+
+```http
+POST /api/v1/auth/login
+Content-Type: application/json
+
+{ "email": "socio@demo.gym", "password": "Demo1234!", "device": "pixel-7" }
+```
+
+```json
+{
+  "userId": 5,
+  "email": "socio@demo.gym",
+  "firstName": "Socio",
+  "lastName": "Demo",
+  "accessToken": "eyJ...",
+  "refreshToken": "solo si X-Client: mobile"
+}
+```
+
+Errores: `{"error":"invalid_credentials","message":"..."}` con 401; `locked` con 429; `invalid_request` con 400.
+
+> CSRF está deshabilitado globalmente. La cookie de refresh se protege con `SameSite=Strict` + ruta acotada. Si el backoffice pasa a usar cookies para todo, hay que activar CSRF double-submit.
+
+---
+
+## 2. Tenancy y roles
+
+- Toda ruta de negocio cuelga de `/api/v1/gyms/{gymId}/...` o `/api/v1/owners/{ownerId}/...`.
+- `TenantFilter` valida el id de la ruta contra los claims del JWT:
+  - `owners`: lista de owner ids del usuario (`owner_users`).
+  - `gyms`: `[{ "gymId": 1, "role": "SOCIO" }]` desde `gym_users` activos.
+- Si el usuario no tiene claim del gym pero **es dueño** de su owner, entra con rol `OWNER` (acceso total dentro de sus sedes). Gym ajeno o inexistente → 403.
+- El `gym_id`/`owner_id` nunca se toma del body: sale del path validado (`TenantContext`).
+
+Roles de sede: `ADMIN`, `MANAGER`, `TRAINER`, `SOCIO` (+ `OWNER` transversal).
+
+| Operación | Quién |
+|---|---|
+| Crear/editar planes, membresías, pagos, gastos, caja, usuarios | ADMIN, MANAGER (+OWNER) |
+| Cargar inventario y media | ADMIN, MANAGER, TRAINER (+OWNER) |
+| Borrar inventario/media | solo ADMIN (+OWNER) |
+| Rutinas / asignaciones / sesiones | ADMIN, MANAGER, TRAINER (+OWNER); SOCIO solo lee/registra lo propio |
+| Acceso y asistencia | ADMIN, MANAGER, TRAINER (+OWNER) |
+| Ver pagos/reportes propios del socio | SOCIO (vía sus rutinas y asistencia) |
+
+---
+
+## 3. Convenciones
+
+- Montos siempre en **centavos** (`amountCents`, `priceCents`, `openingCents`…).
+- Fechas de negocio: `YYYY-MM-DD`; timestamps: ISO-8601 UTC (`2026-12-10T12:00:00Z`).
+- Booleanos JSON reales; en SQLite se guardan 0/1.
+- Listados: `{ "total": n, "items": [...] }` (algunos agregan `totalCents`, `approvedCents`, etc.).
+- Paginación solo en catálogo (`page` 0-based, `size` máx 500).
+- `version` en tablas de negocio se incrementa en cada update (optimistic locking blando).
+- Auditoría: altas, pagos aprobados/anulados, check-out y cierre de caja escriben `audit_log`.
+
+---
+
+## 4. Catálogo global (read-only)
+
+Sembrado al arranque desde `src/main/resources/catalog/*.json` (export del SQLite de `app_movile`). Idempotente por `catalog_meta.version`.
+
+| Endpoint | Descripción |
+|---|---|
+| `GET /api/v1/catalog/version` | `{version, seededAt, exerciseCount}` |
+| `GET /api/v1/catalog/exercises?lang=es&q=&bodyPart=&equipment=&category=&lite=&page=&size=` | `lite=true` devuelve los 5.632 (cache offline móvil); `lite=false` pagina y agrega descripción/instrucciones |
+| `GET /api/v1/catalog/exercises/{id}?lang=` | detalle; 404 si no existe |
+| `GET /api/v1/catalog/lang/{lang}` | todas las filas i18n de un idioma (`items[].instructions` ya es array) |
+| `GET /api/v1/catalog/aliases` | `[{drawingId, exerciseId}]` (922) |
+
+Datos: 5.632 ejercicios, 11.264 filas i18n, 5.834 strings de UI, 922 alias.
+
+---
+
+## 5. Sede
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}` | GET | cualquiera de la sede | Settings (timezone, currency, graceDays, consentVersion, address, active) |
+| `/api/v1/gyms/{gymId}` | PATCH | ADMIN/MANAGER | Actualiza settings; `graceDays` 0–30 |
+
+```json
+{ "name": "Sede Central", "graceDays": 5, "currency": "ARS" }
+```
+
+---
+
+## 6. Media (fotos y videos de la sede)
+
+Sin transcodificación. Límites: foto 5 MB, video 50 MB. Mimes: `image/jpeg|png|webp`, `video/mp4|webm|quicktime`. Archivos bajo `STORAGE_ROOT` (default `./data/media`) en `{gymId}/…`; referencia en `media_assets`.
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/media?kind=photo\|video\|thumb\|face\|profile\|invoice` | POST | ADMIN/MANAGER/TRAINER | multipart `file`. Devuelve `{id, gymId, kind, mime, sizeBytes, createdAt}` |
+| `/api/v1/gyms/{gymId}/media/{id}` | GET | cualquiera de la sede | Stream. Soporta `Range` → 206 con `Content-Range` (chunk máx 8 MB) |
+| `/api/v1/gyms/{gymId}/media/{id}` | DELETE | ADMIN | Borra fila + archivo y desvincula referencias |
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -F "kind=photo" -F "file=@maquina.jpg;type=image/jpeg" \
+  http://localhost:8080/api/v1/gyms/1/media
+```
+
+Errores: 415 mime no permitido, 413 archivo grande, 404 media inexistente.
+
+---
+
+## 7. Inventario de ejercicios
+
+Una fila por ejercicio *disponible* en la sede (no por máquina). `catalogExerciseId` nullable para ejercicios propios.
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/exercises?q=&available=` | GET | cualquiera de la sede | Lista con nombre resuelto (override → i18n → base) |
+| `/api/v1/gyms/{gymId}/exercises` | POST | ADMIN/MANAGER/TRAINER | Crea; 409 si el catálogo ya está cargado en la sede |
+| `/api/v1/gyms/{gymId}/exercises/{id}` | PUT | ADMIN/MANAGER/TRAINER | Update parcial (`available`, notas, media…) |
+| `/api/v1/gyms/{gymId}/exercises/{id}` | DELETE | ADMIN | 409 si está en rutinas activas/borrador |
+
+```json
+{
+  "catalogExerciseId": "5965",
+  "machineName": "Máquina 1",
+  "available": true,
+  "notes": "Falta mancuerna de 30",
+  "photoAssetId": 1,
+  "videoAssetId": 2
+}
+```
+
+Los assets deben pertenecer a la misma sede (si no, 400).
+
+---
+
+## 8. Planes y membresías
+
+Regla de renovación: si la membresía vigente no venció, el nuevo mes se **apila** sobre `ends_on`; si venció, arranca hoy. Una sola membresía `active` por socio y sede.
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/plans?includeInactive=` | GET | sede | Lista |
+| `/api/v1/gyms/{gymId}/plans` | POST | ADMIN/MANAGER | `{name, description, priceCents}` |
+| `/api/v1/gyms/{gymId}/plans/{id}` | PATCH | ADMIN/MANAGER | Parcial (`active` para desactivar) |
+| `/api/v1/gyms/{gymId}/members` | GET | sede | Socios con estado de membresía + `inside` |
+| `/api/v1/gyms/{gymId}/members/{userId}` | GET | sede | Suscripción actual, estado y historial (24) |
+| `/api/v1/gyms/{gymId}/memberships` | POST | ADMIN/MANAGER | Aplica plan y registra pago |
+
+Estados de membresía (`members`): `none`, `active`, `expiring` (≤7 días), `grace` (vencida dentro de `grace_days` de la sede, puede entrar), `expired`.
+
+```json
+POST /api/v1/gyms/1/memberships
+{ "userId": 5, "planId": 1, "method": "cash", "amountCents": 12000 }
+```
+
+Respuesta: `{membershipId, paymentId, startsOn, endsOn, wasCreated}`.
+Con `method=mercadopago` + `status=pending` devuelve `{paymentId, pending:true}` y **no** toca la membresía; se activa cuando MP aprueba (webhook).
+
+---
+
+## 9. Pagos y anulación
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/payments?userId=&from=&to=&limit=` | GET | sede | `{total, approvedCents, items}` |
+| `/api/v1/gyms/{gymId}/payments/{id}/void` | POST | ADMIN/MANAGER | `{reason}` obligatorio |
+
+Anular un pago aprobado:
+- si el pago había creado la membresía → membresía pasa a `voided`;
+- si era renovación → `ends_on` vuelve al valor anterior (`membership_prev_ends`);
+- el pago queda `voided` con `voided_at/voided_by/void_reason`.
+
+---
+
+## 10. Acceso y asistencia
+
+`POST /api/v1/gyms/{gymId}/access/scan` — ADMIN/MANAGER/TRAINER
+```json
+{ "userId": 5, "method": "manual" }   //  o { "dni": "30444555" }
+```
+Permite si hay membresía vigente o dentro de la gracia; registra en `access_attempts` (`allowed|denied|unknown`) y abre visita si corresponde. Devuelve `{allowed, result, message, daysLeft, membership}`.
+
+| Endpoint | Descripción |
+|---|---|
+| `POST /api/v1/gyms/{gymId}/attendance/{id}/check-out` | Cierra visita (`method` opcional) |
+| `GET /api/v1/gyms/{gymId}/attendance/occupancy` | `{inside, people[]}` |
+| `GET /api/v1/gyms/{gymId}/attendance/today?limit=` | Visitas de hoy |
+| `GET /api/v1/gyms/{gymId}/attendance/members/{userId}?from=&to=&limit=` | Historial del socio |
+| `GET /api/v1/gyms/{gymId}/access/attempts?limit=` | Últimos intentos con resultado |
+
+Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la visita.
+
+---
+
+## 11. Caja
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/cash-shifts/current` | GET | ADMIN/MANAGER | `{open:false}` o turno con `cashInCents`/`expectedCents` |
+| `/api/v1/gyms/{gymId}/cash-shifts/open` | POST | ADMIN/MANAGER | `{openingCents}`; 409 si ya hay una abierta |
+| `/api/v1/gyms/{gymId}/cash-shifts/{id}/close` | POST | ADMIN/MANAGER | `{countedCents, notes}` → expected = apertura + pagos `cash` aprobados del turno; devuelve `differenceCents` |
+| `/api/v1/gyms/{gymId}/cash-shifts/{id}` | GET | ADMIN/MANAGER | Detalle del turno |
+
+---
+
+## 12. Gastos
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/expense-categories` | GET/POST | ADMIN/MANAGER (POST) | Categorías; nombre único por sede (409) |
+| `/api/v1/gyms/{gymId}/expenses?from=&to=&limit=` | GET/POST | ADMIN/MANAGER (POST) | `{categoryId, description, amountCents>0, supplier, method, expenseDate, invoiceAssetId}` |
+| `/api/v1/gyms/{gymId}/expenses/recurring` | GET/POST | ADMIN/MANAGER (POST) | `{description, amountCents, dayOfMonth 1–28, …}` |
+| `/api/v1/gyms/{gymId}/expenses/recurring/generate` | POST | ADMIN/MANAGER | Genera el gasto del mes en curso una sola vez por recurrente |
+
+---
+
+## 13. Reportes
+
+| Endpoint | Descripción |
+|---|---|
+| `GET /api/v1/gyms/{gymId}/reports/income?from=&to=` | Total aprobado + desglose por método |
+| `GET /api/v1/gyms/{gymId}/reports/expenses?from=&to=` | Total + desglose por categoría |
+| `GET /api/v1/gyms/{gymId}/reports/dashboard` | Socios, membresías activas/por vencer/vencidas, adentro ahora, ingresos día/mes, gastos mes, caja abierta, últimos 10 pagos |
+
+`from`/`to` aceptan `YYYY-MM-DD` o ISO completo; default = mes en curso.
+
+---
+
+## 14. Users de la sede
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/users?role=&q=&active=` | GET | sede | Lista con rol y estado |
+| `/api/v1/gyms/{gymId}/users` | POST | ADMIN/MANAGER | Crea usuario global + vínculo. Roles permitidos: `SOCIO`, `TRAINER`, `MANAGER`. Password mínimo 8. 409 si email/DNI ya está en la sede |
+| `/api/v1/gyms/{gymId}/users/{userId}` | PATCH | ADMIN/MANAGER/TRAINER | Edita datos, `status`, `active`, `dni` |
+
+Si el email ya existe como usuario global, se reutiliza la identidad y solo se agrega el vínculo a la sede (multi-gym).
+
+---
+
+## 15. Trainers y rutinas
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/gyms/{gymId}/trainer-assignments?trainerUserId=&active=` | GET | sede | Asignaciones trainer→socio |
+| `/api/v1/gyms/{gymId}/trainer-assignments` | POST | ADMIN/MANAGER/TRAINER | `{trainerUserId, socioUserId, active}`; valida roles en la sede |
+| `/api/v1/gyms/{gymId}/routines?socioUserId=&status=` | GET | sede | SOCIO ve solo las suyas |
+| `/api/v1/gyms/{gymId}/routines/{id}` | GET | sede | Rutina con días e ítems (nombre resuelto del inventario) |
+| `/api/v1/gyms/{gymId}/routines` | POST | ADMIN/MANAGER/TRAINER | Crea rutina + días + ítems en una transacción |
+| `/api/v1/gyms/{gymId}/routines/{id}` | PUT | ADMIN/MANAGER/TRAINER | Update parcial; si viene `days`, reemplaza días/ítems |
+| `/api/v1/gyms/{gymId}/workout-sessions` | POST | SOCIO (propias) / staff | `{routineDayId?, notes?}` |
+| `/api/v1/gyms/{gymId}/workout-sessions/{id}/finish` | POST | SOCIO (propias) / staff | `{notes?}` |
+
+```json
+POST /api/v1/gyms/1/routines
+{
+  "socioUserId": 6,
+  "name": "Full body 3x",
+  "goal": "Fuerza",
+  "status": "draft",
+  "days": [
+    { "label": "Día 1", "focus": "Piernas",
+      "items": [{ "gymExerciseId": 1, "sets": 3, "reps": "10", "restSeconds": 90 }] }
+  ]
+}
+```
+
+Los ítems deben apuntar a ejercicios `available=1` de la misma sede. `status`: `draft|active|archived`.
+
+---
+
+## 16. Owner y SaaS
+
+| Endpoint | Método | Roles | Descripción |
+|---|---|---|---|
+| `/api/v1/owners/{ownerId}/gyms` | GET | OWNER | Sedes con socios, membresías activas y gente adentro |
+| `/api/v1/owners/{ownerId}/gyms` | POST | OWNER | `{name, slug, timezone?, currency?, graceDays?, address?}`; slug único por owner (409) |
+| `/api/v1/owners/{ownerId}/summary` | GET | OWNER | Consolidado: sedes, socios, ingresos/gastos del mes |
+| `/api/v1/saas/plans` | GET | autenticado | Planes SaaS activos |
+| `/api/v1/owners/{ownerId}/subscription` | GET/PUT | OWNER | Suscripción SaaS (separada de los cobros del gym) |
+| `/api/v1/owners/{ownerId}/saas-payments` | GET | OWNER | Historial de pagos SaaS |
+
+---
+
+## 17. Mercado Pago (por owner)
+
+Tokens OAuth guardados **cifrados** (AES-GCM, clave `MP_ENC_KEY`).
+
+| Endpoint | Método | Descripción |
+|---|---|---|
+| `/api/v1/owners/{ownerId}/mercadopago` | GET | `{connected, mpUserId, liveMode, connectedAt, updatedAt}` |
+| `/api/v1/owners/{ownerId}/mercadopago` | PUT | `{accessToken, refreshToken?, mpUserId?, liveMode?}` |
+| `/api/v1/owners/{ownerId}/mercadopago` | DELETE | Desconecta |
+| `/api/v1/owners/{ownerId}/payments/{paymentId}/mercadopago/preference` | POST | Crea preferencia real contra la API de MP para un pago `pending`; devuelve `{preferenceId, initPoint}` |
+| `/api/v1/webhooks/mercadopago` | POST | Público. `{type, externalReference, status, paymentId}` |
+
+Flujo de cobro por MP:
+1. `POST /memberships` con `method=mercadopago`, `status=pending` → pago pendiente, membresía intacta.
+2. `POST .../preference` → link de pago (`init_point`) y `provider_ref` guardado.
+3. Webhook con `externalReference = paymentId` y `status=approved|rejected` → pago aprobado/rechazado; si aprueba, se crea/renueva la membresía con la misma regla de apilado y se vincula `membership_id`.
+
+Límites conocidos: el webhook **no verifica firma** todavía y el intercambio OAuth (`code → token`) se carga a mano. Ambos documentados como pendientes antes de producción.
+
+---
+
+## 18. Configuración
+
+`application.yml` (todo con env override):
+
+| Clave | Default | Nota |
+|---|---|---|
+| `DATABASE_PATH` | `./data/app.db` | SQLite; `PRAGMA foreign_keys=ON` |
+| `JWT_SECRET` | secreto de dev | **cambiar en producción** (≥32 bytes) |
+| `STORAGE_ROOT` | `./data/media` | archivos de media |
+| `MP_ENC_KEY` | clave de dev | cifra tokens MP; rotarla invalida los guardados |
+| `BACKOFFICE_URL` | `http://localhost:5173` | back_urls de MP |
+| `MP_API_BASE` | `https://api.mercadopago.com` | override para tests |
+| `app.demo.seed` | `true` | sembrar owner/gym/usuarios demo |
+| `app.demo.password` | `Demo1234!` | password de los demo |
+| `app.catalog.seed-on-start` | `true` | carga idempotente del catálogo |
+
+Usuarios demo (gym 1, owner 1): `owner@`, `admin@`, `manager@`, `trainer@`, `socio@demo.gym`.
+
+---
+
+## 19. Correr y verificar
+
+Maven no está en el PATH; el JDK 25 debe exportarse por shell:
+
+```powershell
+$env:JAVA_HOME='C:\Program Files\Java\jdk-25.0.5.0.2'
+.\mvnw.cmd -B -DskipTests package
+java -jar target\backend-0.1.0.jar
+# spec: http://localhost:8080/v3/api-docs
+```
+
+`ddl-auto: validate` está siempre activo: si una entidad no calza con `V1__schema.sql`, el arranque falla a propósito.
+
+Exportar catálogo desde el SQLite de `app_movile`:
+
+```bash
+node scripts/export-catalog.mjs [ruta/app.db]
+```
+
+### Smoke tests ejecutados
+
+- Auth: login cookie vs móvil, refresh con rotación, reuse → revoca todo (401), bloqueo 5 intentos → 429, logout revoca cookie (401 después).
+- Catálogo: 5.632 ejercicios, búsqueda `sentadilla` = 431, detalle + 404, aliases 922.
+- Media: upload trainer OK, mime inválido 415, Range `bytes=0-9` → 206/10 bytes, gym ajeno 403.
+- Inventario: alta, duplicado 409, update `available=false`, socio 403, trainer delete 403, admin delete 200.
+- Membresías: aplicar, renovar apila mes, estado `active`, anular pago revierte, pending MP no activa.
+- Acceso: scan permitido con gracia, occupancy 1 → 0 tras checkout.
+- Caja: abrir, expected, cerrar con diferencia.
+- Gastos: categoría, gasto, recurrente generado 1 vez (segunda = 0).
+- Reportes: income/dashboard consistentes con pagos y gastos.
+- Rutinas: trainer crea con ítem del inventario, socio ajeno 403, activar, sesión iniciar/finish.
+- Owner: sus sedes, crear sede, 409 slug duplicado, settings PATCH, sede ajena 403.
+- SaaS: planes, suscripción, vencimiento próximo.
+- MP: conectar cifrado, status, webhook ignorado para referencia desconocida.
+
+---
+
+## 20. Pendientes conocidos
+
+1. Webhook MP sin validación de firma/IPN y sin OAuth `code → token`.
+2. Facturación SaaS: solo endpoints; falta job de cobro/renovación.
+3. Acceso facial: se registra el método, sin matching biométrico.
+4. Revalidación de roles contra `gym_users` en cada request (hoy se confía en los claims del access token hasta que expira, ≤15 min).
+5. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
+6. Reportes: falta serie temporal, export CSV y cierre contable mensual.
+7. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.

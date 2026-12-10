@@ -1,0 +1,67 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: opengym-backend
+  web:
+    error:
+      include-message: always
+  datasource:
+    url: jdbc:sqlite:${DATABASE_PATH:./data/app.db}
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 4
+      pool-name: opengym-pool
+      connection-init-sql: PRAGMA foreign_keys=ON
+  jpa:
+    database-platform: org.hibernate.community.dialect.SQLiteDialect
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        format_sql: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  servlet:
+    multipart:
+      max-file-size: 60MB
+      max-request-size: 60MB
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:dev-only-secret-change-me-please-32-bytes-minimum}
+    issuer: opengym
+    access-ttl: 15m
+    refresh-ttl: 30d
+  security:
+    max-failed-attempts: 5
+    lock-duration: 15m
+  storage:
+    root: ${STORAGE_ROOT:./data/media}
+  mp:
+    enc-key: ${MP_ENC_KEY:dev-only-mp-encryption-key-change-me}
+    api-base: ${MP_API_BASE:https://api.mercadopago.com}
+  web:
+    backoffice-url: ${BACKOFFICE_URL:http://localhost:5173}
+  media:
+    photo-max-bytes: 5242880
+    video-max-bytes: 52428800
+    photo-types: image/jpeg,image/png,image/webp
+    video-types: video/mp4,video/webm,video/quicktime
+  catalog:
+    seed-on-start: true
+
+logging:
+  level:
+    root: INFO
+    com.opengym: DEBUG
