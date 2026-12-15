@@ -118,6 +118,46 @@ public class ReportsController {
                 select count(*) from cash_shifts where gym_id = ? and status = 'open'""",
                 Integer.class, gymId);
 
+        int newThisMonth = count("""
+                select count(*) from gym_users
+                where gym_id = ? and role = 'SOCIO' and active = 1 and created_at >= ?""", gymId, monthStart);
+        int todayVisitsCount = count(
+                "select count(*) from attendance where gym_id = ? and check_in_at >= ?", gymId, dayStart);
+        String yesterdayStart = Dates.addDays(today, -1) + "T00:00:00Z";
+        int yesterdayVisits = count("""
+                select count(*) from attendance
+                where gym_id = ? and check_in_at >= ? and check_in_at < ?""", gymId, yesterdayStart, dayStart);
+        List<Map<String, Object>> last7 = jdbc.query("""
+                select substr(check_in_at, 1, 10) as day, count(*) as n
+                from attendance where gym_id = ? and check_in_at >= ?
+                group by day order by day""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("day", rs.getString("day"));
+                    row.put("n", rs.getLong("n"));
+                    return row;
+                }, gymId, Dates.addDays(today, -6) + "T00:00:00Z");
+        List<Map<String, Object>> byPlan = jdbc.query("""
+                select p.name, count(*) as n
+                from memberships m join plans p on p.id = m.plan_id
+                where m.gym_id = ? and m.status = 'active' and m.ends_on >= ?
+                group by p.id, p.name order by n desc""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("name", rs.getString("name"));
+                    row.put("n", rs.getLong("n"));
+                    return row;
+                }, gymId, today);
+        Integer peakHour = null;
+        List<Integer> peak = jdbc.query("""
+                select cast(substr(check_in_at, 12, 2) as integer) as hour, count(*) as n
+                from attendance where gym_id = ? and check_in_at >= ?
+                group by hour order by n desc limit 1""",
+                (rs, i) -> rs.getInt("hour"), gymId, Dates.addDays(today, -30) + "T00:00:00Z");
+        if (!peak.isEmpty()) {
+            peakHour = peak.get(0);
+        }
+
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("date", today);
         body.put("socios", socios);
@@ -129,6 +169,12 @@ public class ReportsController {
         body.put("monthIncomeCents", monthIncome);
         body.put("monthExpensesCents", monthExpenses);
         body.put("cashShiftOpen", openShift != null && openShift > 0);
+        body.put("newThisMonth", newThisMonth);
+        body.put("todayVisitsCount", todayVisitsCount);
+        body.put("yesterdayVisits", yesterdayVisits);
+        body.put("last7", last7);
+        body.put("byPlan", byPlan);
+        body.put("peakHour", peakHour);
 
         body.put("recentPayments", jdbc.query("""
                 select p.id, p.amount_cents, p.method, p.created_at, u.first_name, u.last_name

@@ -8,8 +8,10 @@
 </script>
 
 <div class="item">
-  <img class="thumb" {src} alt="" loading="lazy" decoding="async"
-       onerror={event => { event.currentTarget.style.visibility = 'hidden' }} />
+  {#if src}
+    <img class="thumb" {src} alt="" loading="lazy" decoding="async"
+         onerror={event => { event.currentTarget.style.visibility = 'hidden' }} />
+  {/if}
   <button type="button" class="grow item-open" onclick={() => onOpen(ex)}>
     <span class="tt {exerciseNameClass(ex)}">{exerciseNameFor(ex)}</span>
     <span class="ss">

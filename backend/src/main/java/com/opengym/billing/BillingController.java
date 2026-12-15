@@ -312,23 +312,31 @@ public class BillingController {
     @GetMapping("/payments")
     public Map<String, Object> payments(
             @RequestParam(name = "userId", required = false) Long userId,
+            @RequestParam(name = "shiftId", required = false) Long shiftId,
             @RequestParam(name = "from", required = false) String from,
             @RequestParam(name = "to", required = false) String to,
             @RequestParam(name = "limit", defaultValue = "100") int limit) {
 
         long gymId = TenantContext.requireGymId();
         StringBuilder sql = new StringBuilder("""
-                select p.id, p.user_id, u.first_name, u.last_name, p.amount_cents, p.method, p.status,
+                select p.id, p.user_id, u.first_name, u.last_name, gu.dni, p.amount_cents, p.method, p.status,
                        p.provider, p.provider_ref, p.membership_id, p.plan_id, pl.name as plan_name,
-                       p.created_at, p.voided_at, p.void_reason, p.shift_id
+                       p.created_at, p.voided_at, p.void_reason, p.shift_id,
+                       p.created_by, m.first_name as manager_first, m.last_name as manager_last
                 from payments p
                 join users u on u.id = p.user_id
+                left join gym_users gu on gu.gym_id = p.gym_id and gu.user_id = p.user_id
                 left join plans pl on pl.id = p.plan_id
+                left join users m on m.id = p.created_by
                 where p.gym_id = ?""");
         List<Object> args = new ArrayList<>(List.of(gymId));
         if (userId != null) {
             sql.append(" and p.user_id = ?");
             args.add(userId);
+        }
+        if (shiftId != null) {
+            sql.append(" and p.shift_id = ?");
+            args.add(shiftId);
         }
         if (from != null && !from.isBlank()) {
             sql.append(" and p.created_at >= ?");
@@ -347,7 +355,11 @@ public class BillingController {
             row.put("userId", rs.getLong("user_id"));
             row.put("firstName", rs.getString("first_name"));
             row.put("lastName", rs.getString("last_name"));
+            row.put("dni", rs.getString("dni"));
             row.put("amountCents", rs.getLong("amount_cents"));
+            row.put("createdBy", rs.getObject("created_by"));
+            row.put("managerFirst", rs.getString("manager_first"));
+            row.put("managerLast", rs.getString("manager_last"));
             row.put("method", rs.getString("method"));
             row.put("status", rs.getString("status"));
             row.put("provider", rs.getString("provider"));

@@ -90,7 +90,7 @@ Sembrado al arranque desde `src/main/resources/catalog/*.json` (export del SQLit
 | `GET /api/v1/catalog/version` | `{version, seededAt, exerciseCount}` |
 | `GET /api/v1/catalog/exercises?lang=es&q=&bodyPart=&equipment=&category=&lite=&page=&size=` | `lite=true` devuelve los 5.632 (cache offline móvil); `lite=false` pagina y agrega descripción/instrucciones |
 | `GET /api/v1/catalog/exercises/{id}?lang=` | detalle; 404 si no existe |
-| `GET /api/v1/catalog/lang/{lang}` | todas las filas i18n de un idioma (`items[].instructions` ya es array) |
+| `GET /api/v1/catalog/lang/{lang}` | `{lang, dict, items}`: filas i18n (`items[].instructions` ya es array) + `dict` con los textos de UI (`catalog_ui_strings`, valores parseados) |
 | `GET /api/v1/catalog/aliases` | `[{drawingId, exerciseId}]` (922) |
 
 Datos: 5.632 ejercicios, 11.264 filas i18n, 5.834 strings de UI, 922 alias.
@@ -185,7 +185,7 @@ Con `method=mercadopago` + `status=pending` devuelve `{paymentId, pending:true}`
 
 | Endpoint | Método | Roles | Descripción |
 |---|---|---|---|
-| `/api/v1/gyms/{gymId}/payments?userId=&from=&to=&limit=` | GET | sede | `{total, approvedCents, items}` |
+| `/api/v1/gyms/{gymId}/payments?userId=&shiftId=&from=&to=&limit=` | GET | sede | `{total, approvedCents, items}`; cada item incluye `dni` (de `gym_users`), `shiftId`, `createdBy`, `managerFirst/managerLast` |
 | `/api/v1/gyms/{gymId}/payments/{id}/void` | POST | ADMIN/MANAGER | `{reason}` obligatorio |
 
 Anular un pago aprobado:
@@ -243,7 +243,7 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 |---|---|
 | `GET /api/v1/gyms/{gymId}/reports/income?from=&to=` | Total aprobado + desglose por método |
 | `GET /api/v1/gyms/{gymId}/reports/expenses?from=&to=` | Total + desglose por categoría |
-| `GET /api/v1/gyms/{gymId}/reports/dashboard` | Socios, membresías activas/por vencer/vencidas, adentro ahora, ingresos día/mes, gastos mes, caja abierta, últimos 10 pagos |
+| `GET /api/v1/gyms/{gymId}/reports/dashboard` | Socios, membresías activas/por vencer/vencidas, adentro ahora, ingresos día/mes, gastos mes, caja abierta, últimos 10 pagos; extras `newThisMonth`, `todayVisitsCount`, `yesterdayVisits`, `byPlan`, `last7`, `peakHour` |
 | `GET /api/v1/gyms/{gymId}/reports/attendance?from=&to=` | Visitas totales, adentro ahora, desglose por día y por método |
 
 `from`/`to` aceptan `YYYY-MM-DD` o ISO completo; default = mes en curso.

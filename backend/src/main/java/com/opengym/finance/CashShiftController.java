@@ -160,6 +160,35 @@ public class CashShiftController {
         result.put("cashInCents", cashIn);
         result.put("otherInCents", otherIn);
         result.put("expectedCents", ((Number) shift.get("opening_cents")).longValue() + cashIn);
+        List<Map<String, Object>> payments = jdbc.query("""
+                select p.id, p.user_id, u.first_name, u.last_name, p.amount_cents, p.method, p.status,
+                       p.created_at, pl.name as plan_name
+                from payments p join users u on u.id = p.user_id
+                left join plans pl on pl.id = p.plan_id
+                where p.gym_id = ? and p.shift_id = ? order by p.created_at""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("userId", rs.getLong("user_id"));
+                    row.put("firstName", rs.getString("first_name"));
+                    row.put("lastName", rs.getString("last_name"));
+                    row.put("amountCents", rs.getLong("amount_cents"));
+                    row.put("method", rs.getString("method"));
+                    row.put("status", rs.getString("status"));
+                    row.put("createdAt", rs.getString("created_at"));
+                    row.put("planName", rs.getString("plan_name"));
+                    return row;
+                }, gymId, shiftId);
+        Map<String, Long> byMethod = new LinkedHashMap<>();
+        for (Map<String, Object> payment : payments) {
+            if (!"approved".equals(payment.get("status"))) {
+                continue;
+            }
+            String method = String.valueOf(payment.get("method"));
+            byMethod.merge(method, ((Number) payment.get("amountCents")).longValue(), Long::sum);
+        }
+        result.put("payments", payments);
+        result.put("byMethod", byMethod);
         return result;
     }
 }

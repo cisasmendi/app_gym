@@ -22,15 +22,16 @@
       <button class="btn primary" type="submit">Ingresar</button>
     </form>
 
-    <p class="small dim auth-alt">¿Sos nuevo? <a href="/registro">Registrate como socio</a></p>
+    <p class="small dim auth-alt">¿Sos socio? Descargá la app móvil para registrarte y gestionar tu membresía.</p>
 
     <div class="demo-box">
       <div class="small dim">Usuarios de prueba</div>
       <div class="demo-grid">
-        <span>admin</span><code>admin123</code>
-        <span>manager</span><code>manager123</code>
-        <span>usuario</span><code>usuario123</code>
+        <span>admin</span><code>admin@demo.gym</code>
+        <span>manager</span><code>manager@demo.gym</code>
+        <span>owner</span><code>owner@demo.gym</code>
       </div>
+      <div class="small dim" style="margin-top:6px">Contraseña: <code>Demo1234!</code></div>
     </div>
   </div>
 </main>

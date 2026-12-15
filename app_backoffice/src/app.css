@@ -239,6 +239,7 @@ code { font-size: .9em; color: var(--label-2); }
 .brand span { font-size: var(--fs-body); }
 .topbar-right { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .topbar-right form { margin: 0; }
+.gym-select { max-width: 220px; border: 1px solid var(--sep); background: var(--surface); color: var(--label); border-radius: 99px; padding: 6px 10px; font-size: var(--fs-footnote); }
 .who { color: var(--label-2); font-size: var(--fs-footnote); max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .nav-tabs { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; max-width: 1080px; margin: 0 auto; padding: 10px 16px 4px; }

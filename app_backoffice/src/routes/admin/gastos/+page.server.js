@@ -6,27 +6,25 @@ import {
   expenseTotal, todayISO, isDate,
 } from '#lib/server/gym.js'
 
-export function load (event) {
+export async function load (event) {
   requireRole(event, ['admin'])
   const today = todayISO()
   const from = isDate(event.url.searchParams.get('from')) ? event.url.searchParams.get('from') : today.slice(0, 7) + '-01'
   const to = isDate(event.url.searchParams.get('to')) ? event.url.searchParams.get('to') : today
-  return {
-    from,
-    to,
-    today,
-    expenses: listExpenses({ from, to }),
-    total: expenseTotal({ from, to }),
-    categories: expenseCategories(),
-    recurring: listRecurringExpenses(),
-  }
+  const [expenses, total, categories, recurring] = await Promise.all([
+    listExpenses({ from, to }),
+    expenseTotal({ from, to }),
+    expenseCategories(),
+    listRecurringExpenses(),
+  ])
+  return { from, to, today, expenses, total, categories, recurring }
 }
 
 export const actions = {
   create: async event => {
     const user = requireRole(event, ['admin'])
     const data = await event.request.formData()
-    const result = createExpense({
+    const result = await createExpense({
       category_id: Number(data.get('category_id')) || null,
       description: String(data.get('description') || ''),
       amount: String(data.get('amount') || ''),
@@ -41,7 +39,7 @@ export const actions = {
   category: async event => {
     const user = requireRole(event, ['admin'])
     const data = await event.request.formData()
-    const result = createCategory(String(data.get('name') || ''), user.id)
+    const result = await createCategory(String(data.get('name') || ''), user.id)
     if (result.error) return fail(400, { error: result.error })
     return { message: 'Categoría creada.' }
   },
@@ -49,7 +47,7 @@ export const actions = {
   recurring: async event => {
     const user = requireRole(event, ['admin'])
     const data = await event.request.formData()
-    const result = createRecurringExpense({
+    const result = await createRecurringExpense({
       category_id: Number(data.get('category_id')) || null,
       description: String(data.get('description') || ''),
       amount: String(data.get('amount') || ''),
@@ -63,7 +61,8 @@ export const actions = {
 
   generate: async event => {
     const user = requireRole(event, ['admin'])
-    const result = generateRecurringExpenses(user.id)
+    const result = await generateRecurringExpenses(user.id)
+    if (result.error) return fail(400, { error: result.error })
     return { message: result.created ? `${result.created} gasto(s) recurrente(s) generado(s) para este mes.` : 'No había gastos recurrentes pendientes de generar.' }
   },
 }

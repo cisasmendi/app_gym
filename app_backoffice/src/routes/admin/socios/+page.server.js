@@ -1,19 +1,23 @@
 import { fail } from '@sveltejs/kit'
 import { requireRole } from '#lib/server/auth.js'
 import {
-  listSocios, membershipSummary, countFacePhotos, listPlans,
+  listSocios, membershipSummary, listPlans,
   applyPlan, setUserActive, createUser,
 } from '#lib/server/gym.js'
 
-export function load (event) {
+export async function load (event) {
   requireRole(event, ['admin'])
   const q = String(event.url.searchParams.get('q') || '').trim()
-  const socios = listSocios(q).slice(0, 200).map(socio => ({
+  const [socios, plans] = await Promise.all([
+    listSocios(q),
+    listPlans(),
+  ])
+  const enriched = await Promise.all(socios.slice(0, 200).map(async socio => ({
     ...socio,
-    membership: membershipSummary(socio.id),
-    facePhotos: countFacePhotos(socio.id),
-  }))
-  return { q, socios, plans: listPlans() }
+    membership: await membershipSummary(socio.id),
+    facePhotos: 0,
+  })))
+  return { q, socios: enriched, plans }
 }
 
 export const actions = {
@@ -21,7 +25,7 @@ export const actions = {
     const user = requireRole(event, ['admin'])
     const data = await event.request.formData()
     const method = data.get('method') === 'cash' ? 'other' : String(data.get('method') || 'other')
-    const result = applyPlan(Number(data.get('userId')), Number(data.get('planId')), {
+    const result = await applyPlan(Number(data.get('userId')), Number(data.get('planId')), {
       createdBy: user.id,
       method,
       status: 'approved',
@@ -34,8 +38,10 @@ export const actions = {
     const user = requireRole(event, ['admin'])
     const data = await event.request.formData()
     const userId = Number(data.get('userId'))
-    if (userId === user.id) return fail(400, { error: 'No podés desactivar tu propia cuenta.' })
-    setUserActive(userId, data.get('active') === '1', user.id)
+    const me = event.locals.me
+    if (me && userId === Number(me.userId)) return fail(400, { error: 'No podés desactivar tu propia cuenta.' })
+    const result = await setUserActive(userId, data.get('active') === '1', user.id)
+    if (result.error) return fail(400, { error: result.error })
     return { message: 'Estado del socio actualizado.' }
   },
 
@@ -44,7 +50,7 @@ export const actions = {
     const data = await event.request.formData()
     const email = String(data.get('email') || '').trim().toLowerCase()
     if (!email || !/^\S+@\S+\.\S+$/.test(email)) return fail(400, { error: 'Email inválido.' })
-    const created = createUser({
+    const created = await createUser({
       username: email,
       email,
       password: String(data.get('password') || ''),

@@ -38,11 +38,11 @@
       <button type="button" class="iconbtn" aria-label={t('Close')} onclick={onclose}>×</button>
     </div>
 
-    {#if isVideoSrc(clip) && clipOk}
+    {#if clip && isVideoSrc(clip) && clipOk}
       <video class="detail-img detail-video" src={clip} poster={still}
              autoplay loop muted playsinline
              onerror={() => { clipOk = false }}></video>
-    {:else}
+    {:else if still}
       <img class="detail-img" src={still} alt={exerciseNameFor(ex)} loading="lazy"
            onerror={event => { event.currentTarget.style.visibility = 'hidden' }} />
     {/if}

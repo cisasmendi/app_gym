@@ -1,8 +1,9 @@
-import { getLangPacks } from '#lib/server/catalog.js'
+import { getLangPacks } from '#lib/server/gym.js'
 
-export function GET ({ params }) {
+export async function GET ({ params }) {
   const lang = params.lang === 'en' ? 'en' : params.lang
-  return Response.json(getLangPacks(lang), {
+  const packs = await getLangPacks(lang)
+  return Response.json(packs, {
     headers: { 'cache-control': 'public, max-age=3600' },
   })
 }

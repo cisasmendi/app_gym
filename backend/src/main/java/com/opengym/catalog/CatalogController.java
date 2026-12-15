@@ -130,7 +130,22 @@ public class CatalogController {
                     row.put("instructions", parseInstructions(rs.getString("instructions")));
                     return row;
                 }, lang);
-        return Map.of("lang", lang, "items", rows);
+        Map<String, Object> dict = new LinkedHashMap<>();
+        jdbc.query("select key, value from catalog_ui_strings where lang = ?", rs -> {
+            String raw = rs.getString("value");
+            Object parsed;
+            try {
+                parsed = this.json.readValue(raw, Object.class);
+            } catch (Exception ignored) {
+                parsed = raw;
+            }
+            dict.put(rs.getString("key"), parsed);
+        }, lang);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("lang", lang);
+        body.put("dict", dict);
+        body.put("items", rows);
+        return body;
     }
 
     @GetMapping("/aliases")

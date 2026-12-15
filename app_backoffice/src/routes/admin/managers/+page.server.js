@@ -2,9 +2,9 @@ import { fail } from '@sveltejs/kit'
 import { requireRole } from '#lib/server/auth.js'
 import { listManagers, createUser, setUserActive } from '#lib/server/gym.js'
 
-export function load (event) {
+export async function load (event) {
   requireRole(event, ['admin'])
-  return { managers: listManagers() }
+  return { managers: await listManagers() }
 }
 
 export const actions = {
@@ -15,7 +15,7 @@ export const actions = {
     const email = String(data.get('email') || '').trim().toLowerCase()
     if (!username) return fail(400, { error: 'Usuario requerido.' })
     if (!email || !/^\S+@\S+\.\S+$/.test(email)) return fail(400, { error: 'Email inválido.' })
-    const created = createUser({
+    const created = await createUser({
       username,
       email,
       password: String(data.get('password') || ''),
@@ -35,8 +35,10 @@ export const actions = {
     const admin = requireRole(event, ['admin'])
     const data = await event.request.formData()
     const userId = Number(data.get('userId'))
-    if (userId === admin.id) return fail(400, { error: 'No podés desactivar tu propia cuenta.' })
-    setUserActive(userId, data.get('active') === '1', admin.id)
+    const me = event.locals.me
+    if (me && userId === Number(me.userId)) return fail(400, { error: 'No podés desactivar tu propia cuenta.' })
+    const result = await setUserActive(userId, data.get('active') === '1', admin.id)
+    if (result.error) return fail(400, { error: result.error })
     return { message: 'Estado del manager actualizado.' }
   },
 }

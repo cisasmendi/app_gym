@@ -1,10 +1,9 @@
-// Gym management domain layer: memberships, payments, attendance, cash shifts,
-// expenses, reports and statistics. All of it runs on the server.
-import { getDb } from './db.js'
-import { audit, hashPassword, publicUser } from './auth.js'
+// Capa de dominio del backoffice. Todo va al backend Spring por HTTP vía
+// apiFetch (sesión BFF en cookies httpOnly); no hay base local.
+import { apiFetch } from './auth.js'
+import { currentContext } from './api.js'
 
-const nowISO = () => new Date().toISOString()
-export const todayISO = () => nowISO().slice(0, 10)
+export const todayISO = () => new Date().toISOString().slice(0, 10)
 export const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
 
 export function addDaysISO (iso, days) {
@@ -31,7 +30,6 @@ const toCents = value => {
   } else if (text.includes(',')) {
     text = text.replace(',', '.')
   } else if (/^\d{1,3}(\.\d{3})+$/.test(text)) {
-    // "1.500" / "15.000" written with thousands separators.
     text = text.replaceAll('.', '')
   }
   const number = Number(text)
@@ -40,594 +38,501 @@ const toCents = value => {
 export { toCents }
 
 // ---------------------------------------------------------------------------
-// Settings
+// Cliente de API con contexto de request (sede seleccionada + tokens BFF)
 // ---------------------------------------------------------------------------
-export function getSetting (key, fallback = null) {
-  const row = getDb().prepare('SELECT value FROM settings WHERE key = ?').get(key)
-  return row ? row.value : fallback
+function ctxError () {
+  return { ok: false, status: 500, data: { message: 'Sin contexto de request.' } }
 }
 
-export function setSetting (key, value) {
-  getDb().prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
-    .run(key, String(value))
-}
-
-export function getSettings () {
-  const out = {}
-  for (const row of getDb().prepare('SELECT key, value FROM settings').all()) out[row.key] = row.value
-  return out
-}
-
-export const graceDays = () => Number(getSetting('grace_days', '3')) || 0
-
-// ---------------------------------------------------------------------------
-// Users
-// ---------------------------------------------------------------------------
-export function createUser (data) {
-  const db = getDb()
-  const username = String(data.username || data.email || '').trim().toLowerCase()
-  const email = data.email ? String(data.email).trim().toLowerCase() : null
-  if (!username) return { error: 'Usuario requerido.' }
-  if (!data.password || String(data.password).length < 8) return { error: 'La contraseña debe tener al menos 8 caracteres.' }
-  try {
-    const result = db.prepare(`
-      INSERT INTO users
-        (username, email, password_hash, role, first_name, last_name, dni, birth_date, phone,
-         status, active, consent_at, consent_version, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
-    `).run(
-      username,
-      email,
-      hashPassword(data.password),
-      data.role || 'socio',
-      data.first_name || null,
-      data.last_name || null,
-      data.dni ? String(data.dni).trim() : null,
-      data.birth_date || null,
-      data.phone || null,
-      data.status || 'active',
-      data.consent_at || null,
-      data.consent_version || null,
-      nowISO(),
-    )
-    const id = Number(result.lastInsertRowid)
-    audit(data.created_by ?? null, 'user.create', 'user', id, { role: data.role || 'socio' })
-    return { user: getUserRow(id) }
-  } catch (error) {
-    if (String(error.message).includes('users.email')) return { error: 'Ese email ya está registrado.' }
-    if (String(error.message).includes('users.dni')) return { error: 'Ese DNI ya está registrado.' }
-    if (String(error.message).includes('users.username')) return { error: 'Ese usuario ya existe.' }
-    return { error: 'No se pudo crear el usuario.' }
+function gymApi (path, options = {}) {
+  const ctx = currentContext()
+  if (!ctx || !ctx.event) return Promise.resolve(ctxError())
+  if (!ctx.gym) {
+    return Promise.resolve({ ok: false, status: 400, data: { message: 'No hay una sede seleccionada.' } })
   }
+  return apiFetch(ctx.event, `/gyms/${ctx.gym.gymId}${path}`, options)
 }
 
-export function getUserRow (id) {
-  return getDb().prepare('SELECT * FROM users WHERE id = ?').get(id) || null
+function ownerApi (ownerId, path, options = {}) {
+  const ctx = currentContext()
+  if (!ctx || !ctx.event) return Promise.resolve(ctxError())
+  const id = ownerId ?? (Array.isArray(ctx.event.locals.owners) ? ctx.event.locals.owners[0] : null)
+  if (!id) {
+    return Promise.resolve({ ok: false, status: 400, data: { message: 'No tenés gimnasios como owner.' } })
+  }
+  return apiFetch(ctx.event, `/owners/${id}${path}`, options)
 }
 
-export function setUserActive (id, active, actorId = null) {
-  getDb().prepare('UPDATE users SET active = ?, status = ? WHERE id = ?')
-    .run(active ? 1 : 0, active ? 'active' : 'inactive', id)
-  audit(actorId, active ? 'user.activate' : 'user.deactivate', 'user', id)
+function catalogApi (path, options = {}) {
+  const ctx = currentContext()
+  if (!ctx || !ctx.event) return Promise.resolve(ctxError())
+  return apiFetch(ctx.event, `/catalog${path}`, options)
 }
 
-export function listSocios (query = '') {
-  const q = `%${String(query || '').trim().toLowerCase()}%`
-  return getDb().prepare(`
-    SELECT * FROM users
-     WHERE role = 'socio'
-       AND (? = '%%' OR lower(username) LIKE ? OR lower(email) LIKE ?
-            OR lower(first_name) LIKE ? OR lower(last_name) LIKE ? OR dni LIKE ?)
-     ORDER BY last_name COLLATE NOCASE, first_name COLLATE NOCASE, username
-  `).all(q, q, q, q, q, q).map(publicUser)
+const errText = (res, fallback) => (res && res.data && res.data.message) || fallback
+
+const mapPlan = plan => ({
+  id: plan.id,
+  name: plan.name,
+  description: plan.description,
+  price_cents: plan.priceCents,
+  active: plan.active,
+  created_at: plan.createdAt,
+})
+
+const mapUser = row => ({
+  id: row.userId ?? row.id,
+  username: row.email,
+  email: row.email,
+  role: String(row.role || '').toLowerCase(),
+  first_name: row.firstName ?? row.first_name ?? null,
+  last_name: row.lastName ?? row.last_name ?? null,
+  dni: row.dni ?? null,
+  birth_date: row.birthDate ?? row.birth_date ?? null,
+  phone: row.phone ?? null,
+  status: row.status ?? 'active',
+  active: row.active !== undefined ? !!row.active : true,
+  photo_path: null,
+  created_at: row.createdAt ?? row.since ?? row.created_at ?? null,
+})
+
+const mapPayment = row => ({
+  id: row.id,
+  user_id: row.userId ?? row.user_id,
+  first_name: row.firstName ?? row.first_name ?? null,
+  last_name: row.lastName ?? row.last_name ?? null,
+  username: row.email ?? null,
+  dni: row.dni ?? null,
+  amount_cents: row.amountCents ?? row.amount_cents ?? 0,
+  method: row.method,
+  status: row.status,
+  provider: row.provider ?? null,
+  provider_ref: row.providerRef ?? row.provider_ref ?? null,
+  membership_id: row.membershipId ?? row.membership_id ?? null,
+  plan_id: row.planId ?? row.plan_id ?? null,
+  plan_name: row.planName ?? row.plan_name ?? null,
+  shift_id: row.shiftId ?? row.shift_id ?? null,
+  created_by: row.createdBy ?? row.created_by ?? null,
+  manager_first: row.managerFirst ?? row.manager_first ?? null,
+  manager_last: row.managerLast ?? row.manager_last ?? null,
+  created_at: row.createdAt ?? row.created_at ?? null,
+  voided_at: row.voidedAt ?? row.voided_at ?? null,
+  void_reason: row.voidReason ?? row.void_reason ?? null,
+})
+
+// ---------------------------------------------------------------------------
+// Usuarios
+// ---------------------------------------------------------------------------
+export async function createUser (data) {
+  const role = data.role === 'manager' ? 'MANAGER' : data.role === 'socio' ? 'SOCIO' : String(data.role || 'SOCIO').toUpperCase()
+  const res = await gymApi('/users', {
+    method: 'POST',
+    body: {
+      email: data.email,
+      password: data.password,
+      firstName: data.first_name || null,
+      lastName: data.last_name || null,
+      phone: data.phone || null,
+      dni: data.dni || null,
+      birthDate: data.birth_date || null,
+      role,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo crear el usuario.') }
+  return { user: mapUser({ ...res.data, email: data.email, firstName: data.first_name, lastName: data.last_name, role }) }
 }
 
-export function listManagers () {
-  return getDb().prepare("SELECT * FROM users WHERE role = 'manager' ORDER BY last_name, first_name").all().map(publicUser)
+export async function setUserActive (id, active, actorId = null) {
+  const res = await gymApi(`/users/${id}/${active ? 'activate' : 'deactivate'}`, { method: 'POST' })
+  if (!res.ok) return { error: errText(res, 'No se pudo actualizar el estado del usuario.') }
+  return { ok: true }
 }
 
-export function socioCount () {
-  return getDb().prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'socio'").get().n
+export async function listSocios (query = '') {
+  const q = String(query || '').trim()
+  const res = await gymApi(`/users?role=SOCIO${q ? `&q=${encodeURIComponent(q)}` : ''}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapUser)
+}
+
+export async function listManagers () {
+  const res = await gymApi('/users?role=MANAGER')
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapUser)
 }
 
 // ---------------------------------------------------------------------------
-// Plans
+// Planes
 // ---------------------------------------------------------------------------
-export function listPlans (includeInactive = false) {
-  const where = includeInactive ? '' : 'WHERE active = 1'
-  return getDb().prepare(`SELECT * FROM plans ${where} ORDER BY price_cents, name`).all()
+export async function listPlans (includeInactive = false) {
+  const res = await gymApi(`/plans${includeInactive ? '?includeInactive=true' : ''}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapPlan)
 }
 
-export function getPlan (id) {
-  return getDb().prepare('SELECT * FROM plans WHERE id = ?').get(id) || null
-}
-
-export function savePlan (data, actorId = null) {
-  const db = getDb()
+export async function savePlan (data, actorId = null) {
   const name = String(data.name || '').trim()
-  const price = toCents(data.price)
+  const priceCents = toCents(data.price)
   if (!name) return { error: 'El nombre del plan es obligatorio.' }
-  if (price == null) return { error: 'Precio inválido.' }
+  if (priceCents == null) return { error: 'Precio inválido.' }
   if (data.id) {
-    db.prepare('UPDATE plans SET name = ?, description = ?, price_cents = ?, active = ? WHERE id = ?')
-      .run(name, data.description || null, price, data.active ? 1 : 0, data.id)
-    audit(actorId, 'plan.update', 'plan', data.id, { name, price })
+    const res = await gymApi(`/plans/${data.id}`, {
+      method: 'PATCH',
+      body: { name, description: data.description || null, priceCents, active: !!data.active },
+    })
+    if (!res.ok) return { error: errText(res, 'No se pudo actualizar el plan.') }
     return { ok: true }
   }
-  const result = db.prepare('INSERT INTO plans (name, description, price_cents, active, created_at) VALUES (?, ?, ?, 1, ?)')
-    .run(name, data.description || null, price, nowISO())
-  const id = Number(result.lastInsertRowid)
-  audit(actorId, 'plan.create', 'plan', id, { name, price })
-  return { ok: true, id }
+  const res = await gymApi('/plans', {
+    method: 'POST',
+    body: { name, description: data.description || null, priceCents },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo crear el plan.') }
+  return { ok: true, id: res.data && res.data.id }
 }
 
 // ---------------------------------------------------------------------------
-// Memberships
+// Membresías y pagos
 // ---------------------------------------------------------------------------
-export function currentMembership (userId) {
-  return getDb().prepare(`
-    SELECT m.*, p.name AS plan_name, p.price_cents AS plan_price
-      FROM memberships m
-      JOIN plans p ON p.id = m.plan_id
-     WHERE m.user_id = ? AND m.status = 'active'
-     ORDER BY m.ends_on DESC
-     LIMIT 1
-  `).get(userId) || null
+const STATE_LABEL = {
+  none: 'Sin membresía',
+  active: 'Activa',
+  expiring: 'Por vencer',
+  grace: 'En período de gracia',
+  expired: 'Vencida',
 }
 
-export function membershipState (membership, grace = graceDays()) {
-  if (!membership) {
-    return { code: 'none', label: 'Sin membresía', daysLeft: 0, canEnter: false }
+export async function membershipSummary (userId) {
+  const res = await gymApi(`/members/${userId}`)
+  if (!res.ok || !res.data) {
+    return { membership: null, code: 'none', label: STATE_LABEL.none, daysLeft: 0, canEnter: false }
   }
-  const today = todayISO()
-  const daysLeft = Math.round(
-    (Date.parse(membership.ends_on + 'T00:00:00Z') - Date.parse(today + 'T00:00:00Z')) / 86400000
-  )
-  if (daysLeft < 0) {
-    if (daysLeft + grace >= 0) {
-      return { code: 'grace', label: 'En período de gracia', daysLeft, canEnter: true }
-    }
-    return { code: 'expired', label: 'Vencida', daysLeft, canEnter: false }
-  }
-  if (daysLeft <= 7) return { code: 'expiring', label: 'Por vencer', daysLeft, canEnter: true }
-  return { code: 'active', label: 'Activa', daysLeft, canEnter: true }
-}
-
-export function membershipSummary (userId) {
-  const membership = currentMembership(userId)
-  return { membership, ...membershipState(membership) }
-}
-
-export function membershipHistory (userId, limit = 12) {
-  return getDb().prepare(`
-    SELECT m.*, p.name AS plan_name
-      FROM memberships m JOIN plans p ON p.id = m.plan_id
-     WHERE m.user_id = ?
-     ORDER BY m.created_at DESC
-     LIMIT ?
-  `).all(userId, limit)
-}
-
-/**
- * Extend or create a membership and record the payment. Renewing before expiry
- * stacks the new month on top of the remaining days (business rule 2).
- */
-export function applyPlan (userId, planId, options = {}) {
-  const db = getDb()
-  const plan = getPlan(planId)
-  if (!plan) return { error: 'Plan inválido.' }
-  const user = getUserRow(userId)
-  if (!user || user.role !== 'socio') return { error: 'Socio inválido.' }
-
-  const current = currentMembership(userId)
-  const today = todayISO()
-  const renewing = !!(current && current.ends_on >= today)
-  const startsOn = renewing ? current.starts_on : today
-  const endsOn = addMonthsISO(renewing ? current.ends_on : today, 1)
-  const amount = options.amountCents ?? plan.price_cents
-  const method = options.method || 'cash'
-  const status = options.status || 'approved'
-  const createdAt = options.createdAt || nowISO()
-
-  db.exec('BEGIN')
-  try {
-    let membershipId
-    let wasCreated = 0
-    if (current) {
-      db.prepare('UPDATE memberships SET plan_id = ?, ends_on = ?, status = ? WHERE id = ?')
-        .run(planId, endsOn, 'active', current.id)
-      membershipId = current.id
-    } else {
-      const result = db.prepare('INSERT INTO memberships (user_id, plan_id, starts_on, ends_on, status, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(userId, planId, startsOn, endsOn, 'active', createdAt)
-      membershipId = Number(result.lastInsertRowid)
-      wasCreated = 1
-    }
-    const payment = db.prepare(`
-      INSERT INTO payments
-        (user_id, membership_id, plan_id, amount_cents, method, status, provider, provider_ref,
-         shift_id, created_by, created_at, membership_prev_ends, membership_was_created)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      userId, membershipId, planId, amount, method, status,
-      options.provider || null, options.providerRef || null,
-      options.shiftId || null, options.createdBy || null, createdAt,
-      renewing ? current.ends_on : null, wasCreated,
-    )
-    db.exec('COMMIT')
-    const paymentId = Number(payment.lastInsertRowid)
-    audit(options.createdBy ?? null, 'payment.approve', 'payment', paymentId, {
-      userId, planId, amount, method, endsOn,
-    })
-    return { ok: true, membershipId, paymentId, startsOn, endsOn, wasCreated }
-  } catch (error) {
-    db.exec('ROLLBACK')
-    return { error: 'No se pudo registrar el pago: ' + error.message }
+  const data = res.data
+  const m = data.membership || null
+  const code = data.state || 'none'
+  return {
+    membership: m
+      ? {
+          id: m.id,
+          user_id: userId,
+          plan_id: m.planId,
+          plan_name: m.planName,
+          starts_on: m.startsOn,
+          ends_on: m.endsOn,
+          status: m.status,
+        }
+      : null,
+    code,
+    label: STATE_LABEL[code] || STATE_LABEL.none,
+    daysLeft: data.daysLeft ?? 0,
+    canEnter: !!data.canEnter,
   }
 }
 
-export function getPayment (id) {
-  return getDb().prepare(`
-    SELECT p.*, u.first_name, u.last_name, u.username, pl.name AS plan_name
-      FROM payments p
-      JOIN users u ON u.id = p.user_id
-      LEFT JOIN plans pl ON pl.id = p.plan_id
-     WHERE p.id = ?
-  `).get(id) || null
+export async function membershipHistory (userId, limit = 12) {
+  const res = await gymApi(`/members/${userId}`)
+  if (!res.ok || !res.data) return []
+  return (res.data.history || []).slice(0, limit).map(row => ({
+    id: row.id,
+    plan_name: row.planName,
+    starts_on: row.startsOn,
+    ends_on: row.endsOn,
+    status: row.status,
+    created_at: row.createdAt,
+  }))
 }
 
-export function voidPayment (id, actorId, reason) {
-  const db = getDb()
-  const payment = getPayment(id)
-  if (!payment) return { error: 'Pago inexistente.' }
-  if (payment.status !== 'approved') return { error: 'Solo se pueden anular pagos aprobados.' }
-  if (!String(reason || '').trim()) return { error: 'El motivo de anulación es obligatorio.' }
-
-  db.exec('BEGIN')
-  try {
-    db.prepare('UPDATE payments SET status = ?, voided_at = ?, voided_by = ?, void_reason = ? WHERE id = ?')
-      .run('voided', nowISO(), actorId, String(reason).trim(), id)
-    if (payment.membership_id) {
-      if (payment.membership_was_created) {
-        db.prepare("UPDATE memberships SET status = 'voided' WHERE id = ?").run(payment.membership_id)
-      } else if (payment.membership_prev_ends) {
-        db.prepare("UPDATE memberships SET ends_on = ?, status = 'active' WHERE id = ?")
-          .run(payment.membership_prev_ends, payment.membership_id)
-      }
-    }
-    db.exec('COMMIT')
-  } catch (error) {
-    db.exec('ROLLBACK')
-    return { error: 'No se pudo anular el pago.' }
-  }
-  audit(actorId, 'payment.void', 'payment', id, { reason })
-  return { ok: true }
-}
-
-/** Mercado Pago stub: create a pending payment and leave the membership untouched. */
-export function createMercadoPagoPayment (userId, planId) {
-  const plan = getPlan(planId)
-  if (!plan || !plan.active) return { error: 'Plan inválido.' }
-  const result = getDb().prepare(`
-    INSERT INTO payments
-      (user_id, membership_id, plan_id, amount_cents, method, status, provider, created_at)
-    VALUES (?, NULL, ?, ?, 'mercadopago', 'pending', 'mercadopago', ?)
-  `).run(userId, planId, plan.price_cents, nowISO())
-  audit(userId, 'payment.pending', 'payment', Number(result.lastInsertRowid), { provider: 'mercadopago', planId })
+export async function applyPlan (userId, planId, options = {}) {
+  const res = await gymApi('/memberships', {
+    method: 'POST',
+    body: {
+      userId,
+      planId,
+      amountCents: options.amountCents ?? null,
+      method: options.method || 'cash',
+      status: options.status || 'approved',
+      shiftId: options.shiftId ?? null,
+    },
+  })
+  const data = res.data || {}
+  if (!res.ok) return { error: errText(res, 'No se pudo registrar el pago.') }
+  if (data.pending) return { ok: true, ...data }
   return {
     ok: true,
-    paymentId: Number(result.lastInsertRowid),
-    message: 'Pago con Mercado Pago creado en estado pendiente. La integración real queda para la próxima etapa.',
+    membershipId: data.membershipId,
+    paymentId: data.paymentId,
+    startsOn: data.startsOn,
+    endsOn: data.endsOn,
+    wasCreated: data.wasCreated,
   }
 }
 
-export function listPayments ({ userId = null, from = null, to = null, limit = 100 } = {}) {
-  const filters = []
-  const params = []
-  if (userId != null) { filters.push('p.user_id = ?'); params.push(userId) }
-  if (from) { filters.push('p.created_at >= ?'); params.push(from) }
-  if (to) { filters.push('p.created_at <= ?'); params.push(to + 'T23:59:59.999Z') }
-  const where = filters.length ? 'WHERE ' + filters.join(' AND ') : ''
-  return getDb().prepare(`
-    SELECT p.*, u.first_name, u.last_name, u.username, u.dni,
-           pl.name AS plan_name,
-           m.first_name AS manager_first, m.last_name AS manager_last
-      FROM payments p
-      JOIN users u ON u.id = p.user_id
-      LEFT JOIN plans pl ON pl.id = p.plan_id
-      LEFT JOIN users m ON m.id = p.created_by
-      ${where}
-     ORDER BY p.created_at DESC
-     LIMIT ?
-  `).all(...params, limit)
-}
-
-// ---------------------------------------------------------------------------
-// Attendance / access
-// ---------------------------------------------------------------------------
-export function openVisit (userId) {
-  return getDb().prepare(
-    'SELECT * FROM attendance WHERE user_id = ? AND check_out_at IS NULL ORDER BY check_in_at DESC LIMIT 1'
-  ).get(userId) || null
-}
-
-export function checkIn (userId, { method = 'manual', authorizedBy = null } = {}) {
-  const db = getDb()
-  const user = getUserRow(userId)
-  if (!user || user.role !== 'socio' || !user.active) {
-    db.prepare('INSERT INTO access_attempts (user_id, at, method, result, message, authorized_by) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(userId || null, nowISO(), method, 'denied', 'Cuenta inactiva', authorizedBy)
-    return { error: 'Ingreso denegado: la cuenta del socio está inactiva.' }
-  }
-  const summary = membershipSummary(userId)
-  if (!summary.canEnter) {
-    db.prepare('INSERT INTO access_attempts (user_id, at, method, result, message, authorized_by) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(userId, nowISO(), method, 'denied', summary.label, authorizedBy)
-    return { error: `Ingreso denegado: ${summary.label.toLowerCase()}.` }
-  }
-  if (openVisit(userId)) {
-    return { error: 'El socio ya tiene un ingreso abierto.' }
-  }
-  const at = nowISO()
-  const result = db.prepare(`
-    INSERT INTO attendance (user_id, check_in_at, method_in, authorized_by, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(userId, at, method, authorizedBy, at)
-  db.prepare('INSERT INTO access_attempts (user_id, at, method, result, message, authorized_by) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(userId, at, method, 'allowed', null, authorizedBy)
-  audit(authorizedBy, 'access.in', 'attendance', Number(result.lastInsertRowid), { userId, method })
-  return { ok: true, attendanceId: Number(result.lastInsertRowid) }
-}
-
-export function checkOut (userId, { method = 'manual', authorizedBy = null } = {}) {
-  const visit = openVisit(userId)
-  if (!visit) return { error: 'El socio no está dentro del gimnasio.' }
-  const at = nowISO()
-  getDb().prepare('UPDATE attendance SET check_out_at = ?, method_out = ? WHERE id = ?').run(at, method, visit.id)
-  audit(authorizedBy, 'access.out', 'attendance', visit.id, { userId, method })
+export async function voidPayment (id, actorId, reason) {
+  if (!String(reason || '').trim()) return { error: 'El motivo de anulación es obligatorio.' }
+  const res = await gymApi(`/payments/${id}/void`, { method: 'POST', body: { reason: String(reason).trim() } })
+  if (!res.ok) return { error: errText(res, 'No se pudo anular el pago.') }
   return { ok: true }
 }
 
-export function occupancy () {
-  return getDb().prepare(`
-    SELECT a.id, a.check_in_at, a.method_in, a.user_id,
-           u.first_name, u.last_name, u.username, u.photo_path
-      FROM attendance a
-      JOIN users u ON u.id = a.user_id
-     WHERE a.check_out_at IS NULL
-     ORDER BY a.check_in_at DESC
-  `).all()
+export async function listPayments ({ userId = null, from = null, to = null, limit = 100 } = {}) {
+  const qs = new URLSearchParams()
+  if (userId != null) qs.set('userId', userId)
+  if (from) qs.set('from', from)
+  if (to) qs.set('to', to)
+  qs.set('limit', limit)
+  const res = await gymApi(`/payments?${qs.toString()}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapPayment)
 }
 
-export function todayVisits (limit = 50) {
-  return getDb().prepare(`
-    SELECT a.*, u.first_name, u.last_name, u.username
-      FROM attendance a JOIN users u ON u.id = a.user_id
-     WHERE a.check_in_at >= ?
-     ORDER BY a.check_in_at DESC
-     LIMIT ?
-  `).all(todayISO(), limit)
-}
-
-export function attendanceForUser (userId, { from = null, to = null, limit = 200 } = {}) {
-  const filters = ['user_id = ?']
-  const params = [userId]
-  if (from) { filters.push('check_in_at >= ?'); params.push(from) }
-  if (to) { filters.push('check_in_at <= ?'); params.push(to + 'T23:59:59.999Z') }
-  return getDb().prepare(`
-    SELECT * FROM attendance WHERE ${filters.join(' AND ')}
-     ORDER BY check_in_at DESC LIMIT ?
-  `).all(...params, limit)
-}
-
-export function recentAttempts (limit = 30) {
-  return getDb().prepare(`
-    SELECT a.*, u.first_name, u.last_name, u.username
-      FROM access_attempts a LEFT JOIN users u ON u.id = a.user_id
-     ORDER BY a.at DESC LIMIT ?
-  `).all(limit)
+export async function getPayment (id) {
+  const items = await listPayments({ limit: 500 })
+  return items.find(payment => Number(payment.id) === Number(id)) || null
 }
 
 // ---------------------------------------------------------------------------
-// Cash shifts (manager)
+// Acceso y asistencia
 // ---------------------------------------------------------------------------
-export function currentShift (managerId) {
-  return getDb().prepare("SELECT * FROM cash_shifts WHERE manager_id = ? AND status = 'open' ORDER BY opened_at DESC LIMIT 1")
-    .get(managerId) || null
+export async function checkIn (userId, { method = 'manual' } = {}) {
+  const res = await gymApi('/access/scan', { method: 'POST', body: { userId, method } })
+  if (!res.ok) return { error: errText(res, 'No se pudo registrar el ingreso.') }
+  if (res.data && res.data.allowed === false) return { error: res.data.message || 'Ingreso denegado.' }
+  return { ok: true }
 }
 
-export function openShift (managerId, openingCents) {
-  if (currentShift(managerId)) return { error: 'Ya tenés un turno de caja abierto.' }
-  const result = getDb().prepare(
-    'INSERT INTO cash_shifts (manager_id, opened_at, opening_cents, status) VALUES (?, ?, ?, ?)'
-  ).run(managerId, nowISO(), openingCents || 0, 'open')
-  const id = Number(result.lastInsertRowid)
-  audit(managerId, 'shift.open', 'cash_shift', id, { openingCents })
-  return { ok: true, id }
+export async function checkOut (userId, { method = 'manual' } = {}) {
+  const res = await gymApi('/attendance/occupancy')
+  if (!res.ok) return { error: errText(res, 'No se pudo consultar la ocupación.') }
+  const person = (res.data.people || []).find(row => Number(row.userId) === Number(userId))
+  if (!person) return { error: 'El socio no está dentro del gimnasio.' }
+  const out = await gymApi(`/attendance/${person.attendanceId}/check-out`, { method: 'POST', body: { method } })
+  if (!out.ok) return { error: errText(out, 'No se pudo registrar la salida.') }
+  return { ok: true }
+}
+
+export async function occupancy () {
+  const res = await gymApi('/attendance/occupancy')
+  if (!res.ok) return []
+  return (res.data.people || []).map(row => ({
+    id: row.attendanceId,
+    user_id: row.userId,
+    first_name: row.firstName,
+    last_name: row.lastName,
+    username: null,
+    photo_path: null,
+    check_in_at: row.checkInAt,
+    method_in: row.methodIn || 'manual',
+  }))
+}
+
+export async function todayVisits (limit = 50) {
+  const res = await gymApi(`/attendance/today?limit=${limit}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({
+    id: row.id,
+    user_id: row.userId,
+    first_name: row.firstName,
+    last_name: row.lastName,
+    username: null,
+    check_in_at: row.checkInAt,
+    check_out_at: row.checkOutAt,
+    method_in: row.methodIn,
+    method_out: row.methodOut,
+  }))
+}
+
+export async function recentAttempts (limit = 30) {
+  const res = await gymApi(`/access/attempts?limit=${limit}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({
+    id: row.id,
+    user_id: row.userId,
+    first_name: row.firstName,
+    last_name: row.lastName,
+    at: row.at,
+    method: row.method,
+    result: row.result,
+    message: row.message,
+  }))
+}
+
+// ---------------------------------------------------------------------------
+// Caja
+// ---------------------------------------------------------------------------
+const mapShift = data => ({
+  id: data.id,
+  manager_id: data.managerId,
+  opened_at: data.openedAt,
+  opening_cents: data.openingCents,
+  expected_cents: data.expectedCents,
+  status: 'open',
+  payments: (data.payments || []).map(mapPayment),
+  byMethod: data.byMethod || {},
+})
+
+export async function currentShift (managerId = null) {
+  const res = await gymApi('/cash-shifts/current')
+  if (!res.ok || !res.data || !res.data.open) return null
+  return mapShift(res.data)
 }
 
 export function shiftSummary (shift) {
   if (!shift) return null
-  const payments = getDb().prepare(`
-    SELECT p.*, u.first_name, u.last_name, u.username, u.dni, pl.name AS plan_name
-      FROM payments p
-      JOIN users u ON u.id = p.user_id
-      LEFT JOIN plans pl ON pl.id = p.plan_id
-     WHERE p.shift_id = ?
-     ORDER BY p.created_at
-  `).all(shift.id)
+  const payments = shift.payments || []
   const approved = payments.filter(payment => payment.status === 'approved')
-  const byMethod = { cash: 0, card: 0, transfer: 0, other: 0, mercadopago: 0 }
-  for (const payment of approved) byMethod[payment.method] = (byMethod[payment.method] || 0) + payment.amount_cents
+  const byMethod = { cash: 0, card: 0, transfer: 0, other: 0, mercadopago: 0, ...(shift.byMethod || {}) }
   const cash = byMethod.cash || 0
-  const expected = shift.opening_cents + cash
-  return { shift, payments, approved, byMethod, cash, expected }
-}
-
-export function closeShift (managerId, countedCents) {
-  const shift = currentShift(managerId)
-  if (!shift) return { error: 'No hay un turno abierto.' }
-  if (countedCents == null) return { error: 'Ingresá el efectivo contado.' }
-  const summary = shiftSummary(shift)
-  const difference = countedCents - summary.expected
-  getDb().prepare(`
-    UPDATE cash_shifts
-       SET closed_at = ?, counted_cents = ?, expected_cents = ?, difference_cents = ?, status = 'closed'
-     WHERE id = ?
-  `).run(nowISO(), countedCents, summary.expected, difference, shift.id)
-  audit(managerId, 'shift.close', 'cash_shift', shift.id, { countedCents, expected: summary.expected, difference })
-  return { ok: true, difference }
-}
-
-export function chargeAtCashier ({ managerId, userId, planId, method }) {
-  if (!['cash', 'card', 'transfer', 'other'].includes(method)) return { error: 'Medio de pago inválido.' }
-  const shift = currentShift(managerId)
-  if (!shift) return { error: 'Abrí un turno de caja antes de registrar cobros.' }
-  const plan = getPlan(planId)
-  if (!plan) return { error: 'Elegí un plan válido.' }
-  return applyPlan(userId, planId, { createdBy: managerId, method, shiftId: shift.id, status: 'approved' })
-}
-
-// ---------------------------------------------------------------------------
-// Expenses
-// ---------------------------------------------------------------------------
-export const expenseCategories = () =>
-  getDb().prepare('SELECT * FROM expense_categories WHERE active = 1 ORDER BY name').all()
-
-export function createCategory (name, actorId = null) {
-  const clean = String(name || '').trim()
-  if (!clean) return { error: 'Nombre requerido.' }
-  try {
-    const result = getDb().prepare('INSERT INTO expense_categories (name) VALUES (?)').run(clean)
-    audit(actorId, 'expense_category.create', 'expense_category', Number(result.lastInsertRowid), { name: clean })
-    return { ok: true }
-  } catch {
-    return { error: 'La categoría ya existe.' }
+  return {
+    shift,
+    payments,
+    approved,
+    byMethod,
+    cash,
+    expected: shift.opening_cents + cash,
   }
 }
 
-export function listExpenses ({ from = null, to = null, limit = 200 } = {}) {
-  const filters = []
-  const params = []
-  if (from) { filters.push('e.expense_date >= ?'); params.push(from) }
-  if (to) { filters.push('e.expense_date <= ?'); params.push(to) }
-  const where = filters.length ? 'WHERE ' + filters.join(' AND ') : ''
-  return getDb().prepare(`
-    SELECT e.*, c.name AS category_name, u.first_name AS admin_first, u.last_name AS admin_last
-      FROM expenses e
-      LEFT JOIN expense_categories c ON c.id = e.category_id
-      LEFT JOIN users u ON u.id = e.created_by
-      ${where}
-     ORDER BY e.expense_date DESC, e.id DESC
-     LIMIT ?
-  `).all(...params, limit)
+export async function openShift (managerId, openingCents) {
+  const res = await gymApi('/cash-shifts/open', { method: 'POST', body: { openingCents } })
+  if (!res.ok) return { error: errText(res, 'No se pudo abrir la caja.') }
+  return { ok: true, id: res.data && res.data.id }
 }
 
-export function createExpense (data, actorId = null) {
-  const amount = toCents(data.amount)
-  if (!String(data.description || '').trim()) return { error: 'Descripción requerida.' }
-  if (amount == null) return { error: 'Monto inválido.' }
-  const result = getDb().prepare(`
-    INSERT INTO expenses
-      (category_id, description, amount_cents, supplier, method, expense_date, invoice_path, recurring_id, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    data.category_id || null,
-    String(data.description).trim(),
-    amount,
-    data.supplier || null,
-    data.method || null,
-    isDate(data.expense_date) ? data.expense_date : todayISO(),
-    data.invoice_path || null,
-    data.recurring_id || null,
-    actorId,
-    nowISO(),
-  )
-  const id = Number(result.lastInsertRowid)
-  audit(actorId, 'expense.create', 'expense', id, { amount })
-  return { ok: true, id }
+export async function closeShift (managerId, countedCents) {
+  const shift = await currentShift(managerId)
+  if (!shift) return { error: 'No hay un turno abierto.' }
+  if (countedCents == null) return { error: 'Ingresá el efectivo contado.' }
+  const res = await gymApi(`/cash-shifts/${shift.id}/close`, { method: 'POST', body: { countedCents } })
+  if (!res.ok) return { error: errText(res, 'No se pudo cerrar la caja.') }
+  return { ok: true, difference: res.data && res.data.differenceCents }
 }
 
-export function listRecurringExpenses () {
-  return getDb().prepare(`
-    SELECT r.*, c.name AS category_name
-      FROM recurring_expenses r LEFT JOIN expense_categories c ON c.id = r.category_id
-     WHERE r.active = 1 ORDER BY r.day_of_month, r.description
-  `).all()
+export async function chargeAtCashier ({ managerId, userId, planId, method }) {
+  if (!['cash', 'card', 'transfer', 'other'].includes(method)) return { error: 'Medio de pago inválido.' }
+  const shift = await currentShift(managerId)
+  if (!shift) return { error: 'Abrí un turno de caja antes de registrar cobros.' }
+  return applyPlan(userId, planId, { method, shiftId: shift.id, status: 'approved' })
 }
 
-export function createRecurringExpense (data, actorId = null) {
-  const amount = toCents(data.amount)
-  if (!String(data.description || '').trim()) return { error: 'Descripción requerida.' }
-  if (amount == null) return { error: 'Monto inválido.' }
-  const result = getDb().prepare(`
-    INSERT INTO recurring_expenses
-      (category_id, description, amount_cents, supplier, method, day_of_month, active, created_by, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)
-  `).run(
-    data.category_id || null,
-    String(data.description).trim(),
-    amount,
-    data.supplier || null,
-    data.method || null,
-    Number(data.day_of_month) || 1,
-    actorId,
-    nowISO(),
-  )
-  audit(actorId, 'recurring_expense.create', 'recurring_expense', Number(result.lastInsertRowid))
+// ---------------------------------------------------------------------------
+// Gastos
+// ---------------------------------------------------------------------------
+export async function expenseCategories () {
+  const res = await gymApi('/expense-categories')
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({ id: row.id, name: row.name, active: row.active }))
+}
+
+export async function createCategory (name, actorId = null) {
+  const clean = String(name || '').trim()
+  if (!clean) return { error: 'Nombre requerido.' }
+  const res = await gymApi('/expense-categories', { method: 'POST', body: { name: clean } })
+  if (!res.ok) return { error: errText(res, 'No se pudo crear la categoría.') }
   return { ok: true }
 }
 
-/** Create this month's expense for every recurring item missing one. */
-export function generateRecurringExpenses (actorId = null) {
-  const month = todayISO().slice(0, 7)
-  const db = getDb()
-  let created = 0
-  for (const item of listRecurringExpenses()) {
-    const exists = db.prepare("SELECT 1 FROM expenses WHERE recurring_id = ? AND expense_date LIKE ?")
-      .get(item.id, month + '%')
-    if (exists) continue
-    const day = String(Math.min(Math.max(item.day_of_month, 1), 28)).padStart(2, '0')
-    db.prepare(`
-      INSERT INTO expenses
-        (category_id, description, amount_cents, supplier, method, expense_date, recurring_id, created_by, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(item.category_id, item.description, item.amount_cents, item.supplier, item.method,
-      `${month}-${day}`, item.id, actorId, nowISO())
-    created++
-  }
-  if (created) audit(actorId, 'recurring_expense.generate', 'expense', null, { month, created })
-  return { ok: true, created }
+export async function listExpenses ({ from = null, to = null, limit = 200 } = {}) {
+  const qs = new URLSearchParams()
+  if (from) qs.set('from', from)
+  if (to) qs.set('to', to)
+  qs.set('limit', limit)
+  const res = await gymApi(`/expenses?${qs.toString()}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({
+    id: row.id,
+    category_id: row.categoryId,
+    category_name: row.categoryName,
+    description: row.description,
+    amount_cents: row.amountCents,
+    supplier: row.supplier,
+    method: row.method,
+    expense_date: row.expenseDate,
+    invoice_path: null,
+    recurring_id: row.recurringId,
+    created_at: row.createdAt,
+  }))
 }
 
-export function expenseTotal ({ from = null, to = null } = {}) {
-  const filters = []
-  const params = []
-  if (from) { filters.push('expense_date >= ?'); params.push(from) }
-  if (to) { filters.push('expense_date <= ?'); params.push(to) }
-  const where = filters.length ? 'WHERE ' + filters.join(' AND ') : ''
-  return getDb().prepare(`SELECT COALESCE(SUM(amount_cents), 0) AS total FROM expenses ${where}`).get(...params).total
+export async function createExpense (data, actorId = null) {
+  const amountCents = toCents(data.amount)
+  if (!String(data.description || '').trim()) return { error: 'Descripción requerida.' }
+  if (amountCents == null || amountCents <= 0) return { error: 'Monto inválido.' }
+  const res = await gymApi('/expenses', {
+    method: 'POST',
+    body: {
+      categoryId: data.category_id || null,
+      description: String(data.description).trim(),
+      amountCents,
+      supplier: data.supplier || null,
+      method: data.method || null,
+      expenseDate: isDate(data.expense_date) ? data.expense_date : todayISO(),
+      recurringId: data.recurring_id || null,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo registrar el gasto.') }
+  return { ok: true, id: res.data && res.data.id }
+}
+
+export async function listRecurringExpenses () {
+  const res = await gymApi('/expenses/recurring')
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({
+    id: row.id,
+    category_id: row.categoryId,
+    category_name: row.categoryName,
+    description: row.description,
+    amount_cents: row.amountCents,
+    supplier: row.supplier,
+    method: row.method,
+    day_of_month: row.dayOfMonth,
+    active: row.active,
+  }))
+}
+
+export async function createRecurringExpense (data, actorId = null) {
+  const amountCents = toCents(data.amount)
+  if (!String(data.description || '').trim()) return { error: 'Descripción requerida.' }
+  if (amountCents == null || amountCents <= 0) return { error: 'Monto inválido.' }
+  const res = await gymApi('/expenses/recurring', {
+    method: 'POST',
+    body: {
+      categoryId: data.category_id || null,
+      description: String(data.description).trim(),
+      amountCents,
+      supplier: data.supplier || null,
+      method: data.method || null,
+      dayOfMonth: Number(data.day_of_month) || 1,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo crear el gasto recurrente.') }
+  return { ok: true }
+}
+
+export async function generateRecurringExpenses (actorId = null) {
+  const res = await gymApi('/expenses/recurring/generate', { method: 'POST' })
+  if (!res.ok) return { error: errText(res, 'No se pudieron generar los gastos recurrentes.') }
+  return { ok: true, created: res.data ? res.data.created : 0 }
+}
+
+export async function expenseTotal ({ from = null, to = null } = {}) {
+  const qs = new URLSearchParams()
+  if (from) qs.set('from', from)
+  if (to) qs.set('to', to)
+  const res = await gymApi(`/reports/expenses?${qs.toString()}`)
+  if (!res.ok) return 0
+  return res.data.totalCents || 0
 }
 
 // ---------------------------------------------------------------------------
-// Reports / statistics
+// Reportes / estadísticas
 // ---------------------------------------------------------------------------
-export function incomeReport ({ from, to }) {
+export async function incomeReport ({ from, to }) {
   const today = todayISO()
   const start = isDate(from) ? from : today.slice(0, 7) + '-01'
   const end = isDate(to) ? to : today
-  const rows = getDb().prepare(`
-    SELECT p.*, u.first_name, u.last_name, u.username, u.dni,
-           pl.name AS plan_name,
-           m.first_name AS manager_first, m.last_name AS manager_last
-      FROM payments p
-      JOIN users u ON u.id = p.user_id
-      LEFT JOIN plans pl ON pl.id = p.plan_id
-      LEFT JOIN users m ON m.id = p.created_by
-     WHERE p.created_at >= ? AND p.created_at <= ?
-     ORDER BY p.created_at DESC
-  `).all(start, end + 'T23:59:59.999Z')
-
+  const qs = new URLSearchParams({ from: start, to: end, limit: '500' })
+  const res = await gymApi(`/payments?${qs.toString()}`)
+  const rows = res.ok ? (res.data.items || []).map(mapPayment) : []
   const byMethod = { cash: 0, card: 0, transfer: 0, other: 0, mercadopago: 0 }
   const byManager = {}
   let approvedTotal = 0
@@ -650,150 +555,320 @@ export function incomeReport ({ from, to }) {
   return { from: start, to: end, rows, byMethod, byManager, approvedTotal, voidedTotal, pendingTotal }
 }
 
-export function dashboardStats () {
-  const db = getDb()
-  const today = todayISO()
-  const month = today.slice(0, 7)
-  const monthStart = month + '-01'
-  const weekEnd = addDaysISO(today, 7)
-  const grace = graceDays()
-  const graceCutoff = addDaysISO(today, -grace)
-
-  const socios = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'socio' AND active = 1").get().n
-  const newThisMonth = db.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'socio' AND created_at >= ?").get(monthStart).n
-  const activeMembers = db.prepare(`
-    SELECT COUNT(DISTINCT user_id) AS n FROM memberships m
-     WHERE m.status = 'active' AND m.ends_on >= ? AND m.user_id IN (SELECT id FROM users WHERE role = 'socio' AND active = 1)
-  `).get(graceCutoff).n
-  const expiring = db.prepare(`
-    SELECT COUNT(DISTINCT user_id) AS n FROM memberships m
-     WHERE m.status = 'active' AND m.ends_on >= ? AND m.ends_on <= ?
-       AND m.user_id IN (SELECT id FROM users WHERE role = 'socio' AND active = 1)
-  `).get(today, weekEnd).n
-  const expired = Math.max(0, socios - activeMembers)
-  const inside = db.prepare('SELECT COUNT(*) AS n FROM attendance WHERE check_out_at IS NULL').get().n
-  const todayIncome = db.prepare("SELECT COALESCE(SUM(amount_cents),0) AS n FROM payments WHERE status = 'approved' AND created_at >= ?").get(today).n
-  const monthIncome = db.prepare("SELECT COALESCE(SUM(amount_cents),0) AS n FROM payments WHERE status = 'approved' AND created_at >= ?").get(monthStart).n
-  const monthExpenses = db.prepare('SELECT COALESCE(SUM(amount_cents),0) AS n FROM expenses WHERE expense_date >= ?').get(monthStart).n
-  const yesterday = addDaysISO(today, -1)
-  const todayVisitsCount = db.prepare('SELECT COUNT(*) AS n FROM attendance WHERE check_in_at >= ?').get(today).n
-  const yesterdayVisits = db.prepare('SELECT COUNT(*) AS n FROM attendance WHERE check_in_at >= ? AND check_in_at < ?').get(yesterday, today).n
-
-  const byPlan = db.prepare(`
-    SELECT p.name, COUNT(*) AS n, SUM(p.price_cents) AS revenue
-      FROM memberships m JOIN plans p ON p.id = m.plan_id
-     WHERE m.status = 'active' AND m.ends_on >= ?
-     GROUP BY p.id ORDER BY n DESC
-  `).all(today)
-
-  const last7 = db.prepare(`
-    SELECT substr(check_in_at, 1, 10) AS day, COUNT(*) AS n
-      FROM attendance
-     WHERE check_in_at >= ?
-     GROUP BY day ORDER BY day
-  `).all(addDaysISO(today, -6))
-
-  const peak = db.prepare(`
-    SELECT substr(check_in_at, 12, 2) AS hour, COUNT(*) AS n
-      FROM attendance WHERE check_in_at >= ?
-     GROUP BY hour ORDER BY n DESC LIMIT 1
-  `).get(addDaysISO(today, -30))
-
+export async function dashboardStats () {
+  const res = await gymApi('/reports/dashboard')
+  const d = (res.ok && res.data) ? res.data : {}
+  const monthIncome = d.monthIncomeCents || 0
+  const monthExpenses = d.monthExpensesCents || 0
   return {
-    socios, newThisMonth, activeMembers, expiring, expired, inside,
-    todayIncome, monthIncome, monthExpenses, monthNet: monthIncome - monthExpenses,
-    todayVisitsCount, yesterdayVisits, byPlan, last7,
-    peakHour: peak ? Number(peak.hour) : null,
-    today, month,
+    socios: d.socios || 0,
+    newThisMonth: d.newThisMonth || 0,
+    activeMembers: d.activeMemberships || 0,
+    expiring: d.expiringSoon || 0,
+    expired: d.expired || 0,
+    inside: d.inside || 0,
+    todayIncome: d.todayIncomeCents || 0,
+    monthIncome,
+    monthExpenses,
+    monthNet: monthIncome - monthExpenses,
+    todayVisitsCount: d.todayVisitsCount || 0,
+    yesterdayVisits: d.yesterdayVisits || 0,
+    byPlan: d.byPlan || [],
+    last7: d.last7 || [],
+    peakHour: d.peakHour ?? null,
+    today: d.date || todayISO(),
+    month: (d.date || todayISO()).slice(0, 7),
   }
 }
 
-export function userSocioStats (userId) {
-  const db = getDb()
-  const visits = db.prepare('SELECT COUNT(*) AS n FROM attendance WHERE user_id = ?').get(userId).n
-  const last = db.prepare('SELECT check_in_at FROM attendance WHERE user_id = ? ORDER BY check_in_at DESC LIMIT 1').get(userId)
-  const payments = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(amount_cents),0) AS total FROM payments WHERE user_id = ? AND status = 'approved'").get(userId)
-  return { visits, lastVisit: last?.check_in_at || null, payments: payments.n, paidTotal: payments.total }
+// ---------------------------------------------------------------------------
+// Catálogo global (backend /api/v1/catalog)
+// ---------------------------------------------------------------------------
+const catalogCache = new Map()
+
+function once (key, fn) {
+  if (!catalogCache.has(key)) {
+    const promise = fn().catch(error => { catalogCache.delete(key); throw error })
+    catalogCache.set(key, promise)
+  }
+  return catalogCache.get(key)
 }
 
-export function listUserPhotos (userId, kind = null) {
-  const filters = ['user_id = ?']
-  const params = [userId]
-  if (kind) { filters.push('kind = ?'); params.push(kind) }
-  return getDb().prepare(`SELECT * FROM user_photos WHERE ${filters.join(' AND ')} ORDER BY created_at DESC`).all(...params)
+const parseJson = (text, fallback) => {
+  if (text == null) return fallback
+  if (typeof text !== 'string') return text
+  try { return JSON.parse(text) } catch { return fallback }
 }
 
-export function countFacePhotos (userId) {
-  return getDb().prepare("SELECT COUNT(*) AS n FROM user_photos WHERE user_id = ? AND kind = 'face'").get(userId).n
+export function getCatalogue () {
+  return once('catalogue', async () => {
+    const rows = []
+    for (let page = 0; page < 50; page++) {
+      const res = await catalogApi(`/exercises?lang=en&size=500&page=${page}`)
+      if (!res.ok) break
+      const items = (res.data && res.data.items) || []
+      rows.push(...items)
+      if (items.length < 500) break
+    }
+    return rows.map(row => ({
+      id: row.id,
+      n: row.name,
+      bp: row.bodyPart,
+      eq: row.equipment,
+      tg: row.target,
+      mg: row.mg,
+      sm: parseJson(row.sm, []),
+      img: null,
+      gif: null,
+      cat: row.category,
+      ...(row.mk != null ? { mk: row.mk } : {}),
+      ...(row.nd != null ? { nd: parseJson(row.nd, []) } : {}),
+      ...(row.ds ? { ds: true } : {}),
+      ...(row.primaries ? { primaries: parseJson(row.primaries, []) } : {}),
+      ...(row.secondaries ? { secondaries: parseJson(row.secondaries, []) } : {}),
+    }))
+  })
 }
 
-export function addUserPhoto (userId, kind, path) {
-  getDb().prepare('INSERT INTO user_photos (user_id, kind, path, created_at) VALUES (?, ?, ?, ?)')
-    .run(userId, kind, path, new Date().toISOString())
+export function getAliases () {
+  return once('aliases', async () => {
+    const res = await catalogApi('/aliases')
+    const out = {}
+    if (res.ok && Array.isArray(res.data)) {
+      for (const row of res.data) out[row.drawingId] = row.exerciseId
+    }
+    return out
+  })
 }
 
-export function removeUserPhoto (photo) {
-  getDb().prepare('DELETE FROM user_photos WHERE id = ?').run(photo.id)
+function langData (lang) {
+  return once(`lang-data:${lang}`, async () => {
+    const res = await catalogApi(`/lang/${encodeURIComponent(lang)}`)
+    return (res.ok && res.data) ? res.data : { lang, dict: {}, items: [] }
+  })
 }
 
-export function setUserPhoto (userId, path) {
-  getDb().prepare('UPDATE users SET photo_path = ? WHERE id = ?').run(path, userId)
+export function getLangPacks (lang) {
+  if (lang === 'en') return Promise.resolve({ lang, dict: {}, instr: {}, names: {} })
+  return langData(lang).then(data => {
+    const dict = data.dict || {}
+    const instr = {}
+    const names = {}
+    for (const row of data.items || []) {
+      if (row.name) names[row.id] = row.name
+      const steps = Array.isArray(row.instructions)
+        ? row.instructions
+        : (row.instructions ? [String(row.instructions)] : [])
+      if (steps.length) instr[row.id] = steps
+    }
+    return { lang, dict, instr, names }
+  })
 }
 
-export function updateUserProfile (userId, data) {
-  try {
-    getDb().prepare('UPDATE users SET first_name = ?, last_name = ?, phone = ?, email = ? WHERE id = ?')
-      .run(data.first_name || null, data.last_name || null, data.phone || null,
-        data.email ? String(data.email).trim().toLowerCase() : null, userId)
-    return { ok: true }
-  } catch (error) {
-    if (String(error.message).includes('users.email')) return { error: 'Ese email ya está en uso.' }
-    return { error: 'No se pudo actualizar el perfil.' }
+export function getDetails (lang) {
+  return once(`details:${lang}`, async () => {
+    const enData = await langData('en')
+    const enInstr = {}
+    const enDesc = {}
+    for (const row of enData.items || []) {
+      if (row.description) enDesc[row.id] = row.description
+      const steps = Array.isArray(row.instructions)
+        ? row.instructions
+        : (row.instructions ? [String(row.instructions)] : [])
+      if (steps.length) enInstr[row.id] = steps
+    }
+    const descs = {}
+    if (lang !== 'en') {
+      const curData = await langData(lang)
+      for (const row of curData.items || []) {
+        if (row.description) descs[row.id] = row.description
+      }
+    }
+    return { enInstr, enDesc, descs }
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Owner: sedes, Mercado Pago y suscripción SaaS
+// ---------------------------------------------------------------------------
+export async function ownerGyms (ownerId = null) {
+  const res = await ownerApi(ownerId, '/gyms')
+  if (!res.ok) return []
+  return (res.data && res.data.items) || []
+}
+
+export async function createGym (ownerId, data) {
+  const name = String(data.name || '').trim()
+  const slug = String(data.slug || '').trim()
+  if (!name || !slug) return { error: 'Nombre y slug son obligatorios.' }
+  const res = await ownerApi(ownerId, '/gyms', {
+    method: 'POST',
+    body: {
+      name,
+      slug,
+      timezone: data.timezone || null,
+      currency: data.currency || null,
+      graceDays: data.grace_days != null && data.grace_days !== '' ? Number(data.grace_days) : null,
+      address: data.address || null,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo crear la sede.') }
+  return { ok: true, gym: res.data }
+}
+
+export async function ownerSummary (ownerId = null) {
+  const res = await ownerApi(ownerId, '/summary')
+  if (!res.ok || !res.data) return null
+  return res.data
+}
+
+export async function mpStatus (ownerId = null) {
+  const res = await ownerApi(ownerId, '/mercadopago')
+  if (!res.ok || !res.data) return { connected: false }
+  return res.data
+}
+
+export async function connectMp (ownerId, data) {
+  if (!String(data.access_token || '').trim()) return { error: 'El access token es obligatorio.' }
+  const res = await ownerApi(ownerId, '/mercadopago', {
+    method: 'PUT',
+    body: {
+      accessToken: String(data.access_token).trim(),
+      refreshToken: data.refresh_token ? String(data.refresh_token).trim() : null,
+      mpUserId: data.mp_user_id || null,
+      liveMode: data.live_mode === 'on' || data.live_mode === true,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo conectar Mercado Pago.') }
+  return { ok: true }
+}
+
+export async function disconnectMp (ownerId = null) {
+  const res = await ownerApi(ownerId, '/mercadopago', { method: 'DELETE' })
+  if (!res.ok) return { error: errText(res, 'No se pudo desconectar Mercado Pago.') }
+  return { ok: true }
+}
+
+export async function saasPlans () {
+  const ctx = currentContext()
+  if (!ctx || !ctx.event) return []
+  const res = await apiFetch(ctx.event, '/saas/plans')
+  if (!res.ok) return []
+  return (res.data && res.data.items) || []
+}
+
+export async function saasSubscription (ownerId = null) {
+  const res = await ownerApi(ownerId, '/subscription')
+  if (!res.ok || !res.data) return { subscribed: false }
+  return res.data
+}
+
+export async function saasSubscribe (ownerId, data) {
+  const planId = Number(data.saas_plan_id)
+  if (!planId) return { error: 'Elegí un plan SaaS.' }
+  const res = await ownerApi(ownerId, '/subscription', {
+    method: 'PUT',
+    body: { saasPlanId: planId, mpSubscriptionId: data.mp_subscription_id || null },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo guardar la suscripción.') }
+  return { ok: true }
+}
+
+export async function saasPayments (ownerId = null) {
+  const res = await ownerApi(ownerId, '/saas-payments')
+  if (!res.ok) return []
+  return (res.data && res.data.items) || []
+}
+
+// ---------------------------------------------------------------------------
+// Inventario de ejercicios de la sede y media
+// ---------------------------------------------------------------------------
+const mapGymExercise = row => ({
+  id: row.id,
+  catalog_exercise_id: row.catalogExerciseId,
+  name: row.name,
+  machine_name: row.machineName,
+  available: !!row.available,
+  notes: row.notes,
+  photo_asset_id: row.photoAssetId,
+  video_asset_id: row.videoAssetId,
+  thumb_asset_id: row.thumbAssetId,
+  body_part: row.bodyPart,
+  target: row.target,
+  equipment: row.equipment,
+  created_at: row.createdAt,
+  updated_at: row.updatedAt,
+})
+
+export async function listGymExercises ({ q = '', available = null } = {}) {
+  const qs = new URLSearchParams()
+  if (q) qs.set('q', q)
+  if (available != null) qs.set('available', available ? 'true' : 'false')
+  const suffix = qs.toString() ? `?${qs.toString()}` : ''
+  const res = await gymApi(`/exercises${suffix}`)
+  if (!res.ok) return []
+  return ((res.data && res.data.items) || []).map(mapGymExercise)
+}
+
+export async function createGymExercise (data) {
+  const catalogExerciseId = data.catalog_exercise_id ? String(data.catalog_exercise_id).trim() : null
+  const name = data.name ? String(data.name).trim() : null
+  if (!catalogExerciseId && !name) return { error: 'Elegí un ejercicio del catálogo o escribí un nombre.' }
+  const res = await gymApi('/exercises', {
+    method: 'POST',
+    body: {
+      catalogExerciseId,
+      name: catalogExerciseId ? null : name,
+      machineName: data.machine_name ? String(data.machine_name).trim() : null,
+      available: data.available !== false && data.available !== '0' && data.available !== 'off',
+      notes: data.notes ? String(data.notes).trim() : null,
+      photoAssetId: data.photo_asset_id ? Number(data.photo_asset_id) : null,
+      videoAssetId: data.video_asset_id ? Number(data.video_asset_id) : null,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo agregar el ejercicio.') }
+  return { ok: true, exercise: mapGymExercise(res.data) }
+}
+
+export async function updateGymExercise (id, data) {
+  const res = await gymApi(`/exercises/${id}`, {
+    method: 'PUT',
+    body: {
+      machineName: data.machine_name !== undefined ? (String(data.machine_name).trim() || null) : null,
+      available: data.available !== undefined ? (data.available === true || data.available === '1' || data.available === 'on') : null,
+      notes: data.notes !== undefined ? (String(data.notes).trim() || null) : null,
+      photoAssetId: data.photo_asset_id ? Number(data.photo_asset_id) : null,
+      videoAssetId: data.video_asset_id ? Number(data.video_asset_id) : null,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo actualizar el ejercicio.') }
+  return { ok: true, exercise: mapGymExercise(res.data) }
+}
+
+export async function deleteGymExercise (id) {
+  const res = await gymApi(`/exercises/${id}`, { method: 'DELETE' })
+  if (!res.ok) return { error: errText(res, 'No se pudo eliminar el ejercicio.') }
+  return { ok: true }
+}
+
+export async function uploadGymMedia (file, kind = 'photo') {
+  if (!file || typeof file === 'string' || !file.size) return { error: 'Archivo requerido.' }
+  const form = new FormData()
+  form.set('file', file, file.name || (kind === 'video' ? 'video.mp4' : 'photo.jpg'))
+  const res = await gymApi(`/media?kind=${encodeURIComponent(kind)}`, { method: 'POST', body: form })
+  if (!res.ok) return { error: errText(res, 'No se pudo subir el archivo.') }
+  return { ok: true, id: res.data && res.data.id, mime: res.data && res.data.mime }
+}
+
+export async function createMercadoPagoPayment (userId, planId) {
+  const res = await gymApi('/memberships', {
+    method: 'POST',
+    body: { userId, planId, method: 'mercadopago', status: 'pending' },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo iniciar el pago con Mercado Pago.') }
+  return {
+    ok: true,
+    paymentId: res.data && res.data.paymentId,
+    message: 'Pago con Mercado Pago creado en estado pendiente. La acreditación llega por webhook.',
   }
 }
-
-export function setUserStatus (userId, status) {
-  getDb().prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId)
-}
-
-export function setUserConsent (userId, consent, version = 'v1') {
-  getDb().prepare('UPDATE users SET consent_at = ?, consent_version = ? WHERE id = ?')
-    .run(consent ? new Date().toISOString() : null, consent ? version : null, userId)
-}
-
-const cleanClinical = value => {
-  const text = String(value ?? '').trim()
-  return text ? text.slice(0, 2000) : null
-}
-
-/** Medical history is fetched separately so it never rides along in staff list payloads. */
-export function getMedicalHistory (userId) {
-  return getDb().prepare(`
-    SELECT medical_conditions, medications, allergies, medical_notes, medical_updated_at
-      FROM users WHERE id = ?
-  `).get(userId) || null
-}
-
-export function hasMedicalHistory (userId) {
-  const row = getDb().prepare('SELECT medical_updated_at FROM users WHERE id = ?').get(userId)
-  return !!row?.medical_updated_at
-}
-
-export function updateMedicalHistory (userId, data) {
-  const at = new Date().toISOString()
-  getDb().prepare(`
-    UPDATE users
-       SET medical_conditions = ?, medications = ?, allergies = ?, medical_notes = ?, medical_updated_at = ?
-     WHERE id = ?
-  `).run(
-    cleanClinical(data.medical_conditions),
-    cleanClinical(data.medications),
-    cleanClinical(data.allergies),
-    cleanClinical(data.medical_notes),
-    at,
-    userId,
-  )
-  audit(userId, 'medical.update', 'user', userId)
-  return { ok: true, medical_updated_at: at }
-}
-

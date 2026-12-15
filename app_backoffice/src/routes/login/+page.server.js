@@ -16,6 +16,9 @@ export const actions = {
     }
     const result = await authenticate(username, password)
     if (result.error) return fail(400, { username, error: result.error })
+    if (result.user.role === 'socio') {
+      return fail(403, { username, error: 'El portal de socios se usa desde la app móvil.' })
+    }
 
     let ip = null
     try { ip = event.getClientAddress() } catch { /* not available in some adapters */ }

@@ -1,18 +1,22 @@
-// Authentication, sessions and role guards.
-import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+// Authentication, sesión BFF y guards de rol.
+// Los tokens del backend viven en cookies httpOnly; el browser nunca ve el JWT.
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { redirect } from '@sveltejs/kit'
-import { getDb } from './db.js'
-import { backendFetch } from './api.js'
+import { backendFetch, cookieValue } from './api.js'
 
 export const SESSION_COOKIE = 'sid'
+export const ACCESS_COOKIE = 'og_at'
+export const REFRESH_COOKIE = 'og_rt'
+
 const SESSION_MS = 8 * 60 * 60 * 1000 // 8 hours, sliding
-const MAX_FAILED = 5
-const LOCK_MS = 15 * 60 * 1000
+const REFRESH_MAX_AGE = 30 * 24 * 60 * 60 // 30 días
+const SECRET = process.env.SESSION_SECRET || randomBytes(32).toString('hex')
 
 export const HOME = {
   admin: '/admin',
   manager: '/manager',
-  socio: '/socio',
+  owner: '/owner',
+  socio: '/login',
 }
 
 export const homeFor = role => HOME[role] || '/login'
@@ -20,48 +24,56 @@ export const homeFor = role => HOME[role] || '/login'
 export const ROLE_LABEL = {
   admin: 'Administrador',
   manager: 'Manager',
+  owner: 'Owner',
   socio: 'Socio',
 }
 
-export function hashPassword (password) {
-  const salt = randomBytes(16).toString('hex')
-  const hash = scryptSync(String(password), salt, 64).toString('hex')
-  return `scrypt$${salt}$${hash}`
+const ROLE_MAP = { OWNER: 'admin', ADMIN: 'admin', MANAGER: 'manager', TRAINER: 'socio', SOCIO: 'socio' }
+
+/** Rol local a partir del perfil del backend (`/auth/me`). */
+export function localRole (me) {
+  if (Array.isArray(me?.owners) && me.owners.length > 0) return 'admin'
+  const gym = Array.isArray(me?.gyms) && me.gyms.length > 0 ? me.gyms[0] : null
+  const backendRole = gym && gym.role ? String(gym.role).toUpperCase() : null
+  return ROLE_MAP[backendRole] || 'socio'
 }
 
-export function verifyPassword (password, stored) {
-  const [algorithm, salt, hash] = String(stored || '').split('$')
-  if (algorithm !== 'scrypt' || !salt || !hash) return false
-  const expected = Buffer.from(hash, 'hex')
-  const actual = scryptSync(String(password), salt, 64)
-  return expected.length === actual.length && timingSafeEqual(expected, actual)
-}
-
-const publicUser = row => {
-  if (!row) return null
+/** Usuario de sesión (forma legacy que consumen las páginas). */
+export function userFromMe (me) {
   return {
-    id: row.id,
-    username: row.username,
-    email: row.email,
-    role: row.role,
-    first_name: row.first_name,
-    last_name: row.last_name,
-    dni: row.dni,
-    birth_date: row.birth_date,
-    phone: row.phone,
-    photo_path: row.photo_path,
-    status: row.status,
-    active: !!row.active,
-    consent_at: row.consent_at,
-    consent_version: row.consent_version,
-    created_at: row.created_at,
-    last_login_at: row.last_login_at,
+    id: me.userId,
+    username: me.email,
+    email: me.email,
+    role: localRole(me),
+    first_name: me.firstName ?? null,
+    last_name: me.lastName ?? null,
+    status: 'active',
+    active: true,
   }
 }
-export { publicUser }
 
-export function getUserById (id) {
-  return publicUser(getDb().prepare('SELECT * FROM users WHERE id = ?').get(id))
+export function isOwner (me) {
+  return Array.isArray(me?.owners) && me.owners.length > 0
+}
+
+// Tokens pendientes: `authenticate()` los deja acá y `createSession()` los
+// consume en el mismo request. Sin cambios en la ruta de login.
+const pendingTokens = new Map()
+
+function rememberTokens (userId, tokens) {
+  if (!userId || !tokens || !tokens.accessToken) return
+  pendingTokens.set(String(userId), { ...tokens, at: Date.now() })
+  if (pendingTokens.size > 200) {
+    const cutoff = Date.now() - 60 * 1000
+    for (const [key, value] of pendingTokens) if (value.at < cutoff) pendingTokens.delete(key)
+  }
+}
+
+function takeTokens (userId) {
+  const key = String(userId)
+  const tokens = pendingTokens.get(key) || null
+  pendingTokens.delete(key)
+  return tokens
 }
 
 export async function authenticate (usernameInput, password) {
@@ -69,58 +81,21 @@ export async function authenticate (usernameInput, password) {
   if (!login) return { error: 'Ingresá tu usuario o email.' }
   if (!password) return { error: 'Ingresá tu contraseña.' }
 
-  // El backend autentica por email; si escribieron un username local, lo resolvemos a email.
-  let email = login
-  if (!login.includes('@')) {
-    try {
-      const row = getDb().prepare('SELECT email FROM users WHERE lower(username) = ? LIMIT 1').get(login)
-      if (row && row.email) email = String(row.email).toLowerCase()
-    } catch { /* sin DB local: se intenta igual con el texto ingresado */ }
-  }
-
-  const loginResult = await backendFetch('/auth/login', { method: 'POST', body: { email, password } })
+  // El backend acepta email o el local-part del email como usuario.
+  const loginResult = await backendFetch('/auth/login', { method: 'POST', body: { email: login, password } })
   if (!loginResult.ok) return { error: loginError(loginResult) }
 
-  const me = await backendFetch('/auth/me', { token: loginResult.data && loginResult.data.accessToken })
+  const accessToken = loginResult.data && loginResult.data.accessToken
+  const refreshToken = (loginResult.data && loginResult.data.refreshToken)
+    || cookieValue(loginResult.cookies, 'og_refresh')
+  if (!accessToken) return { error: 'El backend no devolvió un access token.' }
+
+  const me = await backendFetch('/auth/me', { token: accessToken })
   if (!me.ok) return { error: 'No se pudo leer el perfil del backend.' }
 
-  return { user: mirrorUser(me.data, loginResult.data) }
-}
-
-const ROLE_MAP = { OWNER: 'admin', ADMIN: 'admin', MANAGER: 'manager', TRAINER: 'socio', SOCIO: 'socio' }
-
-function localRole (me) {
-  if (Array.isArray(me.owners) && me.owners.length > 0) return 'admin' // dueño: accede a todo
-  const gym = Array.isArray(me.gyms) && me.gyms.length > 0 ? me.gyms[0] : null
-  const backendRole = gym && gym.role ? String(gym.role).toUpperCase() : null
-  return ROLE_MAP[backendRole] || 'socio'
-}
-
-/** Refleja el usuario del backend en la SQLite local (mismo email = mismo usuario). */
-function mirrorUser (me, login) {
-  const db = getDb()
-  const email = String((me && me.email) || (login && login.email) || '').trim().toLowerCase()
-  let row = db.prepare('SELECT * FROM users WHERE lower(email) = ? LIMIT 1').get(email)
-  if (!row) row = db.prepare('SELECT * FROM users WHERE lower(username) = ? LIMIT 1').get(email)
-
-  const first = (me && me.firstName) || null
-  const last = (me && me.lastName) || null
-  const nowIso = new Date().toISOString()
-
-  if (row) {
-    db.prepare(`UPDATE users
-        SET first_name = COALESCE(?, first_name), last_name = COALESCE(?, last_name),
-            active = 1, status = 'active', last_login_at = ?
-      WHERE id = ?`).run(first, last, nowIso, row.id)
-    return getUserById(row.id)
-  }
-
-  const result = db.prepare(`INSERT INTO users
-      (username, email, password_hash, role, first_name, last_name, status, active, created_at, last_login_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)`)
-    .run(email, email, `remote$${randomBytes(16).toString('hex')}`, localRole(me),
-      first, last, nowIso, nowIso)
-  return getUserById(Number(result.lastInsertRowid))
+  const user = userFromMe(me.data)
+  rememberTokens(user.id, { accessToken, refreshToken })
+  return { user }
 }
 
 function loginError (result) {
@@ -131,61 +106,121 @@ function loginError (result) {
   return message || 'No se pudo iniciar sesión.'
 }
 
-export function createSession (userId, { ip = null, userAgent = null } = {}) {
-  const now = new Date()
-  const expires = new Date(now.getTime() + SESSION_MS)
-  const id = randomUUID() + randomUUID().replaceAll('-', '')
-  getDb().prepare(`
-    INSERT INTO sessions (id, user_id, created_at, last_seen_at, expires_at, ip, user_agent)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, userId, now.toISOString(), now.toISOString(), expires.toISOString(), ip, userAgent)
-  return { id, expires }
+/* ------------------------------- sesión BFF ------------------------------- */
+
+function sign (payload) {
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+  const mac = createHmac('sha256', SECRET).update(body).digest('base64url')
+  return `${body}.${mac}`
 }
 
-export function setSessionCookie (event, session) {
-  event.cookies.set(SESSION_COOKIE, session.id, {
+function unsign (value) {
+  if (!value) return null
+  const [body, mac] = String(value).split('.')
+  if (!body || !mac) return null
+  const expected = createHmac('sha256', SECRET).update(body).digest()
+  const actual = Buffer.from(mac, 'base64url')
+  if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null
+  try { return JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) } catch { return null }
+}
+
+function cookieOptions (event, extra = {}) {
+  return {
     path: '/',
     httpOnly: true,
     sameSite: 'lax',
     secure: event.url.protocol === 'https:',
-    expires: session.expires,
-  })
+    ...extra,
+  }
+}
+
+function writeSessionCookie (event, userId, expires) {
+  event.cookies.set(SESSION_COOKIE, sign({ u: userId, exp: expires.getTime() }), cookieOptions(event, { expires }))
+}
+
+function writeTokenCookies (event, tokens) {
+  if (!tokens) return
+  if (tokens.accessToken) {
+    event.cookies.set(ACCESS_COOKIE, tokens.accessToken, cookieOptions(event, { maxAge: 60 * 60 }))
+  }
+  if (tokens.refreshToken) {
+    event.cookies.set(REFRESH_COOKIE, tokens.refreshToken, cookieOptions(event, { maxAge: REFRESH_MAX_AGE }))
+  }
+}
+export { writeTokenCookies as setTokenCookies }
+
+export function createSession (userId, { ip = null, userAgent = null } = {}) {
+  const expires = new Date(Date.now() + SESSION_MS)
+  return {
+    id: randomUUID() + randomBytes(8).toString('hex'),
+    userId,
+    expires,
+    ip,
+    userAgent,
+    tokens: takeTokens(userId),
+  }
+}
+
+export function setSessionCookie (event, session) {
+  writeSessionCookie(event, session.userId, session.expires)
+  writeTokenCookies(event, session.tokens || takeTokens(session.userId))
 }
 
 export function clearSessionCookie (event) {
   event.cookies.delete(SESSION_COOKIE, { path: '/' })
+  event.cookies.delete(ACCESS_COOKIE, { path: '/' })
+  event.cookies.delete(REFRESH_COOKIE, { path: '/' })
 }
 
 export function destroySession (event) {
-  const sid = event.cookies.get(SESSION_COOKIE)
-  if (sid) getDb().prepare('DELETE FROM sessions WHERE id = ?').run(sid)
+  const refreshToken = event.cookies.get(REFRESH_COOKIE)
+  if (refreshToken) {
+    // Revocación en el backend; no bloquea el logout local.
+    backendFetch('/auth/logout', { method: 'POST', headers: { 'X-Refresh-Token': refreshToken } })
+      .catch(() => {})
+  }
   clearSessionCookie(event)
 }
 
-/** Resolve the session cookie into a fresh `locals.user` (sliding 8h expiry). */
+/** Verifica la cookie firmada (sliding 8h) y devuelve `{ id }` del usuario backend. */
 export function sessionUser (event) {
-  const sid = event.cookies.get(SESSION_COOKIE)
-  if (!sid) return null
-  const db = getDb()
-  const row = db.prepare(`
-    SELECT u.*, s.id AS session_id, s.expires_at
-      FROM sessions s
-      JOIN users u ON u.id = s.user_id
-     WHERE s.id = ?
-  `).get(sid)
+  const data = unsign(event.cookies.get(SESSION_COOKIE))
+  if (!data || !data.u) return null
+  if (Number(data.exp) <= Date.now()) {
+    clearSessionCookie(event)
+    return null
+  }
+  writeSessionCookie(event, data.u, new Date(Date.now() + SESSION_MS))
+  return { id: Number(data.u) }
+}
 
-  const now = Date.now()
-  if (!row || !row.active || Date.parse(row.expires_at) <= now) {
-    if (row) db.prepare('DELETE FROM sessions WHERE id = ?').run(sid)
+/** Refresh token rotativo contra el backend. Renueva cookies o cierra la sesión. */
+export async function refreshSession (event) {
+  const refreshToken = event.cookies.get(REFRESH_COOKIE)
+  if (!refreshToken) return null
+
+  const result = await backendFetch('/auth/refresh', { method: 'POST', body: { refreshToken } })
+  const data = result.data || {}
+  if (!result.ok || !data.accessToken) {
     clearSessionCookie(event)
     return null
   }
 
-  const expires = new Date(now + SESSION_MS)
-  db.prepare('UPDATE sessions SET last_seen_at = ?, expires_at = ? WHERE id = ?')
-    .run(new Date(now).toISOString(), expires.toISOString(), sid)
-  setSessionCookie(event, { id: sid, expires })
-  return publicUser(row)
+  writeTokenCookies(event, {
+    accessToken: data.accessToken,
+    refreshToken: data.refreshToken || refreshToken,
+  })
+  return data.accessToken
+}
+
+/** Llamada a la API con el access token de la sesión y refresh transparente. */
+export async function apiFetch (event, path, { method = 'GET', body = null } = {}) {
+  let result = await backendFetch(path, { method, body, token: event.cookies.get(ACCESS_COOKIE) })
+  if (result.status === 401 && event.cookies.get(REFRESH_COOKIE)) {
+    const token = await refreshSession(event)
+    if (token) result = await backendFetch(path, { method, body, token })
+  }
+  return result
 }
 
 export function requireUser (event) {
@@ -202,14 +237,9 @@ export function requireRole (event, roles) {
   return user
 }
 
-export function audit (userId, action, entity = null, entityId = null, detail = null) {
-  try {
-    getDb().prepare(
-      'INSERT INTO audit_log (user_id, action, entity, entity_id, detail, at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(userId ?? null, action, entity, entityId == null ? null : String(entityId),
-      detail == null ? null : (typeof detail === 'string' ? detail : JSON.stringify(detail)),
-      new Date().toISOString())
-  } catch {
-    // Auditing must never break the user flow.
-  }
+/** Área de owner: el perfil debe tener al menos un owner asociado. */
+export function requireOwner (event) {
+  const user = requireRole(event, ['admin'])
+  if (!isOwner(event.locals.me)) throw redirect(303, '/admin')
+  return user
 }
