@@ -1,25 +1,35 @@
 # Implementación — openGym Gestión
 
-**Versión:** 0.3.0
-**Fecha:** 09/12/2026
-**Base:** `docs/detalle.md` (historias de usuario v1.0)
+**Versión:** 0.4.1
+**Fecha:** 16/12/2026
+**Base:** `docs/detalle.md` (historias de usuario v1.0), `docs/plan-saas.md`, `docs/api-backend.md`
 
-Documento técnico de lo implementado: arquitectura, modelo de datos, rutas, flujos,
-seguridad, validaciones y pendientes.
+Documento técnico de lo implementado: arquitectura, autenticación BFF, rutas, flujos,
+inventario/media, validaciones y pendientes.
 
 ---
 
 ## 1. Resumen
 
-El repositorio pasó de ser un SPA de exploración muscular a una aplicación de gestión de
-gimnasio sobre **SvelteKit 3 + SQLite**, conservando el explorador original en
-`/explorador` y agregándolo al portal del socio en `/socio/ejercicios`.
+El sistema quedó dividido en dos aplicaciones desde la Fase 2:
 
-Roles:
+- **Backend Spring Boot** (`backend/`): fuente de verdad y toda la lógica de negocio.
+  Multi-tenant por sede (`gymId`), seguridad JWT con access + refresh rotativo y
+  `TenantFilter` que revalida rol y pertenencia en cada request. Contrato en
+  `docs/api-backend.md`.
+- **Backoffice SvelteKit** (`app_backoffice/`): BFF con SSR. No tiene base de datos
+  propia: todo pasa por HTTP contra el backend. Los tokens viven en cookies `httpOnly`;
+  el navegador nunca ve el JWT.
+- **App móvil** (`app_movile/`): todavía el clon heredado SvelteKit + SQLite; su
+  conversión a SPA + Capacitor es F3.
 
-- **Administrador**: socios, planes, cobros, gastos, managers y estadísticas.
-- **Manager**: control de acceso, ocupación y caja.
-- **Socio**: membresía, pagos, asistencias, ejercicios, perfil e historia clínica.
+Roles en el backoffice:
+
+- **Owner**: `/owner` — sedes, Mercado Pago y suscripción SaaS.
+- **Administrador**: `/admin` — panel, socios, planes, cobros, gastos, managers e inventario.
+- **Manager**: `/manager` — control de acceso y caja.
+
+El socio y el trainer no usan el backoffice (login rechazado): su interfaz es la app móvil.
 
 ---
 
@@ -27,195 +37,174 @@ Roles:
 
 | Tema | Decisión |
 |---|---|
-| Framework | SvelteKit 3, Svelte 5 (runes) |
-| Base de datos | SQLite embebido con `node:sqlite` (`DatabaseSync`) |
-| Deploy | `@sveltejs/adapter-node` |
-| Config de Kit | En `vite.config.js` (`sveltekit({ adapter })`); Kit 3 ya no usa `svelte.config.js` |
+| Backend | Spring Boot 4.1.3, Java 25, Maven wrapper |
+| Persistencia | SQLite del backend + Flyway (`backend/data/app.db`), `ddl-auto=validate` |
+| Seguridad backend | JWT access/refresh, `TenantFilter`/`TenantContext`, revalidación de rol por request |
+| Backoffice | SvelteKit 3, Svelte 5 (runes), `@sveltejs/adapter-node` |
+| Auth backoffice | BFF: cookies `httpOnly` `og_at`/`og_rt` + sesión firmada `sid` (HMAC) |
+| Config de Kit | En `vite.config.js` (`sveltekit({ adapter })`); Kit 3 no usa `svelte.config.js` |
 | Alias | `#lib/*` (Kit 3 reemplazó `$lib`) |
-| SSR | Activado en toda la app; desactivado solo en `/explorador` y `/socio/ejercicios` |
+| SSR | Activado en el backoffice; `/explorador` es client-heavy (`ssr = false`) |
 | Estilos | `src/app.css` (sistema visual heredado + utilidades de gestión) |
 | Sin TypeScript | Proyecto JavaScript, sin preprocesadores |
 
-### Por qué SSR selectivo
+### BFF: sesión y tokens
 
-La gestión es server-first y se puede testear/renderizar en servidor. El explorador
-muscular es client-heavy (`localStorage`, `location`, efectos del mapa corporal), por eso
-esas dos rutas tienen `ssr = false` en su `+page.js`.
+- `POST /login` llama `authenticate()` → `POST /auth/login` + `GET /auth/me`.
+- Cookies emitidas por el BFF:
+  - `og_at`: access token del backend (`httpOnly`, `SameSite=Lax`; cookie 1h, pero el JWT expira a los 15 min — `app.jwt.access-ttl` — y `apiFetch` refresca ante 401).
+  - `og_rt`: refresh token (`httpOnly`, `SameSite=Lax`, 30 días).
+  - `sid`: sesión propia firmada con HMAC SHA-256 `{u: userId, exp}`, deslizante 8h.
+    Secreto en `SESSION_SECRET` (si falta, random por proceso → sesiones se pierden al reiniciar).
+- `apiFetch(event, path, options)` agrega `Authorization: Bearer` y, ante 401, refresca con
+  `POST /auth/refresh` y reintenta una vez.
+- `hooks.server.js` valida `sid`, consulta `/auth/me`, resuelve sedes y arma el contexto de
+  request (`runWithContext`, `AsyncLocalStorage`). Rechaza roles `socio`/`trainer`.
+- Sede seleccionada en cookie `gymId` (no `httpOnly`, validada contra las sedes del usuario).
+  Con más de una sede, el layout muestra un selector; con una, un badge.
+- Un `OWNER` obtiene todas sus sedes vía `GET /owners/{id}/gyms` y rol efectivo `OWNER`.
 
 ---
 
 ## 3. Estructura
 
 ```
-src/
-  app.html
-  app.css
-  hooks.server.js              sesión -> locals.user
-  lib/
-    gym.js                     formato de dinero/fechas/etiquetas (cliente)
-    components/gym/RoleNav.svelte
-    server/
-      db.js                    conexión SQLite lazy + migraciones
-      schema.js                esquema + migrate()
-      auth.js                  hash, login, sesiones, guards, auditoría
-      gym.js                   dominio: membresías, pagos, accesos, caja, gastos, reportes
-      catalog.js               catálogo openGym (SQLite)
-      media.js                 media de ejercicios real o placeholder
-      uploads.js               fotos de perfil/faciales
-    openGym/                   módulos heredados del explorador
-  routes/
-    +layout.server.js          expone user al layout
-    +layout.svelte             topbar + estilos
-    +page.server.js            redirección por rol
-    +error.svelte
-    login/                     ingreso
-    registro/                  alta pública de socio
-    socio/                     portal del socio
-    manager/                   acceso y caja
-    admin/                     panel, socios, planes, cobros, gastos, managers
-    explorador/                explorador muscular heredado
-    exercise-media/[...path]   media real o placeholder
-    uploads/[userId]/[file]    fotos protegidas por sesión
-    api/lang, api/details      i18n del explorador
-scripts/
-  seed-db.mjs                  siembra catálogo + usuarios demo + planes
-  sync-openGym.mjs             sincronización desde el frontend original
-  parity.mjs
-  translate-descriptions.mjs
-data/
-  app.db                       base SQLite (git-ignored)
-  uploads/                     fotos (git-ignored)
+backend/
+  src/main/java/com/opengym/
+    auth/ catalog/ media/ inventory/ gym/ users/ billing/ attendance/
+    finance/ expenses/ owner/ mp/ saas/ trainer/ tenancy/ seed/
+  src/main/resources/db/migration/V1__schema.sql
+
+app_backoffice/
+  src/
+    hooks.server.js            sesión BFF -> locals.user/me/gyms/gym + contexto
+    lib/
+      gym.js                   formato de dinero/fechas/etiquetas (cliente)
+      components/gym/RoleNav.svelte
+      components/ExerciseRow.svelte, ExerciseDetail.svelte
+      openGym/                 módulos heredados del explorador (cliente)
+      server/
+        api.js                 backendFetch, cookies, AsyncLocalStorage
+        auth.js                authenticate, sesión BFF, refresh, guards
+        gym.js                 capa de dominio 100% API (incl. catálogo/owner/inventario)
+    routes/
+      +layout.server.js, +layout.svelte, +page.server.js, +error.svelte
+      login/, logout/
+      admin/                   +layout, panel, socios, planes, cobros, gastos,
+                               managers, inventario
+      manager/                 +layout, panel, caja
+      owner/                   +layout, sedes + Mercado Pago + SaaS
+      explorador/
+      api/lang/[lang], api/details    i18n del explorador (respaldados por el catálogo del backend)
+      api/media/[id]           proxy autenticado de media de la sede
+  scripts/                     tools heredados del explorador (no los usa el backoffice)
+  .env / .env.example          BACKEND_URL, SESSION_SECRET
+
+app_movile/                    pendiente de F3
+docs/                          api-backend.md, implementacion.md, plan-saas.md, detalle.md
 ```
 
 ---
 
 ## 4. Puesta en marcha
 
-Requisitos: Node **22.17+** (recomendado 24).
+Backend (el seeding del catálogo puede tardar):
 
-```bash
+```powershell
+$env:JAVA_HOME='C:\Program Files\Java\jdk-25.0.5.0.2'
+cd backend
+.\mvnw.cmd -B -DskipTests package
+& "$env:JAVA_HOME\bin\java.exe" -jar target\backend-0.1.0.jar   # :8080
+```
+
+Backoffice:
+
+```powershell
+cd app_backoffice
 npm install
-npm run dev          # predev siembra la base si no existe
-```
-
-Producción:
-
-```bash
 npm run build
-ORIGIN=http://localhost:3000 PORT=3000 node build
+$env:BACKEND_URL='http://localhost:8080'
+$env:SESSION_SECRET='<hex de 32 bytes>'
+$env:ORIGIN='http://localhost:3100'; $env:PORT='3100'
+node build
 ```
 
-Variables:
+Variables del backoffice:
 
 | Variable | Uso | Default |
 |---|---|---|
-| `DATABASE_PATH` | ruta de SQLite | `data/app.db` |
-| `UPLOAD_DIR` | fotos subidas | `data/uploads` |
-| `MEDIA_DIR` | carpeta con `still/` y `clip/` | `static/exercise-media` |
+| `BACKEND_URL` | URL base del backend Spring | `http://localhost:8080` |
+| `SESSION_SECRET` | secreto HMAC para firmar `sid` | random por proceso |
 | `ORIGIN` | origen público para CSRF de adapter-node | — |
+| `PORT` | puerto de escucha | `3000` |
 
-`MEDIA_DIR` se lee desde `.env` (local, git-ignored) o del entorno. `.env.example` sirve
-de plantilla. En esta máquina apunta a:
-
-```env
-MEDIA_DIR="D:/proyectos/mis proyectos/openGym/catalogue/media"
-```
+`node build` no carga `.env` por sí solo: pasá las variables por entorno (o usá dotenv).
+Se removieron `DATABASE_PATH`, `UPLOAD_DIR` y `MEDIA_DIR` (capa SQLite/media local eliminada).
 
 ### Usuarios demo
 
-| Rol | Usuario | Contraseña |
+Password `Demo1234!` (seeder del backend; gym 1, owner 1):
+
+| Rol | Email | ID backend |
 |---|---|---|
-| Administrador | `admin` | `admin123` |
-| Manager | `manager` | `manager123` |
-| Socio | `usuario` | `usuario123` |
+| Owner | `owner@demo.gym` | 1 |
+| Admin | `admin@demo.gym` | 2 |
+| Manager | `manager@demo.gym` | 3 |
+| Trainer | `trainer@demo.gym` | 4 |
+| Socio | `socio@demo.gym` | 5 |
 
-El socio demo tiene membresía Mensual activa y un pago registrado.
-
----
-
-## 5. Modelo de datos
-
-### Catálogo openGym (heredado)
-
-- `exercises`, `exercise_i18n`, `ui_strings`, `exercise_aliases`.
-- Se siembran desde `src/lib/openGym/*` con `scripts/seed-db.mjs`.
-- 5.632 ejercicios, 11.264 filas i18n, 5.834 strings de UI.
-
-### Gestión
-
-| Tabla | Contenido |
-|---|---|
-| `users` | roles, datos personales, estado, bloqueo, consentimiento, historia clínica |
-| `sessions` | sesiones activas con expiración deslizante |
-| `settings` | gym_name, currency, grace_days, consent_version |
-| `plans` | planes y precios en centavos |
-| `memberships` | período `starts_on`/`ends_on` por socio |
-| `payments` | cobros, estado, medio, vínculo a turno y reversión de membresía |
-| `attendance` | ingresos/salidas con método |
-| `access_attempts` | intentos permitidos/denegados |
-| `cash_shifts` | turnos de caja, apertura/cierre y diferencias |
-| `expenses` | gastos del gimnasio |
-| `expense_categories` | categorías administrables |
-| `recurring_expenses` | gastos recurrentes mensuales |
-| `user_photos` | fotos faciales y de perfil |
-| `audit_log` | acciones sensibles (altas, pagos, anulaciones, accesos, caja) |
-
-Montos siempre en **centavos**; fechas en ISO UTC; visualización local `es-AR`.
-
-### Historia clínica
-
-Columnas en `users`:
-
-- `medical_conditions`
-- `medications`
-- `allergies`
-- `medical_notes`
-- `medical_updated_at`
-
-Se agregan a bases existentes con `migrate()` al abrir la conexión; no hace falta
-resetear datos. No se incluyen en `publicUser`, por lo que no viajan en los listados de
-admin/manager.
+El backoffice acepta owner/admin/manager; trainer y socio usan la app móvil.
 
 ---
 
-## 6. Autenticación y seguridad
+## 5. Datos y API
 
-- Contraseñas con `scrypt` + salt, comparación `timingSafeEqual`.
-- Login por **usuario o email**.
-- Bloqueo temporal de 15 minutos después de 5 intentos fallidos.
-- Sesión en tabla `sessions`; cookie `sid` `httpOnly`, `SameSite=Lax`, `secure` bajo HTTPS.
-- Expiración deslizante de 8 horas; se refresca en cada request.
-- Guards:
+- La única base es la del backend (Flyway `V1__schema.sql`): `users`, `gyms`, `gym_users`,
+  `owner_users`, `owners`, `plans`, `memberships`, `payments`, `cash_shifts`, `attendance`,
+  `access_attempts`, `expenses`, `expense_categories`, `recurring_expenses`,
+  `media_assets`, `gym_exercises`, `routines`/`routine_days`/`routine_items`, catálogo
+  (`catalog_exercises`, `catalog_exercise_i18n`, `catalog_ui_strings`, `catalog_aliases`),
+  `audit_log`, entre otras.
+- El backoffice no tiene base local ni migraciones.
+- Catálogo global (5.632 ejercicios) servido por `/api/v1/catalog`; `GET /catalog/lang/{lang}`
+  devuelve `{lang, dict, items}` (`dict` = strings de UI parseados).
+- Inventario de sede: `/api/v1/gyms/{gymId}/exercises` (`GET/POST/PUT/DELETE`) y media:
+  `/api/v1/gyms/{gymId}/media` (`POST` multipart, `GET /{id}` con `Range`, `DELETE /{id}`).
+- Contrato completo de endpoints en `docs/api-backend.md`.
+
+---
+
+## 6. Autenticación y seguridad (backoffice)
+
+- Login por email o username (lo resuelve el backend).
+- Bloqueo temporal por intentos fallidos (lo resuelve el backend).
+- Guards BFF en `lib/server/auth.js`:
   - `requireUser(event)` → redirige a `/login?next=...`.
-  - `requireRole(event, roles)` → redirige al home del rol si no corresponde.
-- Cada grupo (`/admin`, `/manager`, `/socio`) tiene `+layout.server.js` con su guard.
-- Registro público de socios con consentimiento biométrico obligatorio.
-- Auditoría en `audit_log`.
+  - `requireRole(event, roles)` → redirige al home del rol.
+  - `requireOwner(event)` → exige `owners` no vacío en `/auth/me`; si no, redirige a `/admin`.
+- Cada grupo (`/admin`, `/manager`, `/owner`) tiene `+layout.server.js` con su guard.
+- Auditoría de acciones de negocio en el backend; el backoffice no escribe `audit_log`.
+- El navegador nunca recibe el JWT: la cookie `og_at` es `httpOnly` y el HTML no expone tokens.
 
 ---
 
-## 7. Rutas
+## 7. Rutas del backoffice
 
-### Públicas
-
-| Ruta | Función |
-|---|---|
-| `/login` | ingreso |
-| `/registro` | alta de socio |
-| `/explorador` | explorador muscular heredado |
-| `/exercise-media/[...path]` | media real o placeholder |
-| `/uploads/[userId]/[file]` | foto protegida por sesión |
-| `/api/lang/[lang]`, `/api/details` | i18n del explorador |
-
-### Socio
+### Públicas / sesión
 
 | Ruta | Función |
 |---|---|
-| `/socio` | resumen de membresía, visitas y pagos |
-| `/socio/ejercicios` | explorador de ejercicios |
-| `/socio/pagos` | planes, Mercado Pago pendiente e historial |
-| `/socio/asistencias` | historial con filtros |
-| `/socio/perfil` | datos, fotos, consentimiento e historia clínica |
+| `/login` | ingreso (owner/admin/manager) |
+| `/logout` | cierre de sesión y revocación de refresh |
+| `/explorador` | explorador muscular (requiere sesión de staff) |
+| `/api/lang/[lang]`, `/api/details` | i18n del explorador respaldado por el backend |
+| `/api/media/[id]` | proxy de media de la sede con token de sesión (soporta `Range`) |
+
+### Owner
+
+| Ruta | Función |
+|---|---|
+| `/owner` | consolidado del mes, listado/alta de sedes, conexión de Mercado Pago, suscripción SaaS y pagos SaaS |
 
 ### Manager
 
@@ -234,111 +223,115 @@ admin/manager.
 | `/admin/cobros` | informe por período/medio/manager y anulaciones |
 | `/admin/gastos` | gastos, categorías y recurrentes |
 | `/admin/managers` | alta y activación |
+| `/admin/inventario` | ejercicios de la sede: alta, edición, borrado y upload de foto/video |
+
+Eliminadas en F2: `/socio/*`, `/registro`, `/exercise-media/[...path]`, `/uploads/[userId]/[file]`.
 
 ---
 
 ## 8. Flujos principales
 
-### Membresía y pagos
+- **Membresía y pagos**: `POST /memberships` crea/extiende membresía y registra pago;
+  `GET /payments` lista con `dni` (de `gym_users`), `shiftId`, `createdBy` y nombre del
+  manager; `POST /payments/{id}/void` anula.
+- **Caja**: `GET /cash-shifts/current`, `POST /cash-shifts/open`, `POST /cash-shifts/{id}/close`
+  (devuelve `payments`, `byMethod`, diferencia). El close expone los pagos del turno.
+- **Acceso y asistencia**: `/access/scan`, `/attendance/occupancy`, `/attendance/today`,
+  `/access/attempts`, check-out por asistencia.
+- **Gastos**: `/expenses`, `/expense-categories`, `/expenses/recurring`,
+  `/expenses/recurring/generate`.
+- **Reportes**: `/reports/dashboard` (incluye `newThisMonth`, `todayVisitsCount`,
+  `yesterdayVisits`, `byPlan`, `last7`, `peakHour`), `/reports/expenses`.
+- **Owner**: `/owners/{id}/gyms`, `/owners/{id}/summary`, Mercado Pago
+  (`/owners/{id}/mercadopago`), SaaS (`/saas/plans`, `/owners/{id}/subscription`,
+  `/owners/{id}/saas-payments`).
+- **Catálogo**: el explorador carga `getCatalogue()` (paginado `lang=en`), `getAliases()` y
+  `getLangPacks(lang)` desde el backend; `getDetails(lang)` arma instrucciones EN y
+  descripciones del idioma actual.
 
-- `applyPlan(userId, planId)` crea o extiende la membresía y registra el pago.
-- Si la membresía está vigente, el nuevo mes **se suma** al vencimiento actual.
-- Si está vencida, empieza hoy.
-- Un cobro en efectivo exige un turno de caja abierto.
-- Anular un pago restaura el vencimiento anterior o marca la membresía como anulada.
-- Precio siempre desde el plan; no se acepta monto libre en caja.
-
-### Caja
-
-- Apertura con efectivo inicial.
-- Cobro por efectivo, tarjeta, transferencia u otro.
-- Anulación dentro del turno (con motivo).
-- Cierre: efectivo esperado = inicial + cobros en efectivo; se registra contado y diferencia.
-- Turnos cerrados no se modifican; las correcciones las hace el administrador.
-
-### Acceso
-
-- `checkIn` verifica cuenta activa, membresía vigente o período de gracia.
-- Registra `attendance` y `access_attempts`.
-- Evita ingresos duplicados mientras haya una visita abierta.
-- `checkOut` cierra la visita abierta.
-- Ocupación = visitas sin salida.
-- Botón **Facial (demo)** simula el método facial; no hay matching biométrico.
-
-### Historia clínica
-
-- Formulario en `/socio/perfil#historia-clinica`.
-- Aviso en el portal si `medical_updated_at` está vacío.
-- Guarda condiciones, medicación, alergias y observaciones.
-- Privacidad: no se expone en listados de staff.
+Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
 
 ---
 
-## 9. Media de ejercicios
+## 9. Inventario y media
 
-El endpoint `/exercise-media/[...path]` busca en orden:
-
-1. `MEDIA_DIR`
-2. `static/exercise-media/`
-3. `../catalogue/media/`
-
-Si encuentra el archivo real, lo stream-ea con su MIME. Si no:
-
-- imágenes (`still/*.webp`): placeholder SVG `200`;
-- videos (`clip/*.mp4`): `204`.
-
-Esto permite que la app funcione sin la carpeta licenciada de Gym visual y evita
-errores 404 en consola.
+- `/admin/inventario` lista los ejercicios de la sede (`GET /gyms/{id}/exercises`).
+- Alta: ejercicio del catálogo (búsqueda `q` sobre el catálogo cacheado) o ejercicio propio
+  con nombre. Edición de máquina, notas y disponibilidad. Borrado (solo admin).
+- Upload por ejercicio: `POST /gyms/{id}/media?kind=photo|video` con `multipart/form-data`
+  (`file`), y luego `PUT /gyms/{id}/exercises/{exerciseId}` con `photoAssetId`/`videoAssetId`.
+- La vista previa usa `/api/media/{assetId}` (proxy BFF) porque el navegador no tiene el JWT.
+- Límites del backend: foto 5 MB (`image/jpeg|png|webp`), video 50 MB
+  (`video/mp4|webm|quicktime`); streaming con `Range` (206).
+- El catálogo global no incluye imágenes/GIF en el backend: `imgSrc`/`gifSrc` son null-safe
+  y los componentes del explorador ocultan la imagen cuando no hay asset.
 
 ---
 
 ## 10. Migraciones
 
-`src/lib/server/schema.js` expone:
-
-- `SCHEMA`: esquema completo para bases nuevas.
-- `COLUMN_MIGRATIONS`: columnas agregadas después de la primera versión.
-- `migrate(db)`: aplica `ALTER TABLE ... ADD COLUMN` solo si falta.
-
-`getDb()` ejecuta `migrate()` una vez por proceso. Para cambios estructurales mayores se
-recomienda pasar a un runner de migraciones (Drizzle/Prisma).
+- Backend: Flyway (`src/main/resources/db/migration/V1__schema.sql`), `ddl-auto=validate`.
+- Backoffice: sin base de datos ni migraciones (capa SQLite eliminada).
 
 ---
 
-## 11. Validaciones realizadas
+## 11. Validaciones realizadas (2026-12-15)
 
-- Build de producción con adapter-node.
-- Smoke test de servidor: login de los 3 roles, guards, todas las pantallas de admin,
-  apertura/cierre de caja, ingreso/salida, cobro, gasto, manager, plan, Mercado Pago
-  pendiente y registro de socio.
-- Carga de fotos: subida, servido protegido, retiro de consentimiento y borrado.
-- Navegador headless: admin y socio sin errores de runtime.
-- Media real: `image/webp` y `video/mp4` servidos; 0 respuestas `>=400`.
-- Historia clínica: guardado, columnas migradas y aviso de pendiente.
+- `npm run build` (backoffice) y `mvnw package` (backend) OK.
+- Smoke real con backend 8080 + backoffice 3100:
+  - Login owner/admin vía BFF; cookies `sid`, `og_at`, `og_rt` con `HttpOnly`; sin JWT en HTML.
+  - `/owner` 200 (sedes, Mercado Pago, suscripción); `/admin`, `/admin/inventario`,
+    `/explorador` 200.
+  - `/api/lang/es` con `dict` (5.834 claves); `/api/details` con instrucciones.
+  - `GET /api/v1/gyms/1/payments` 200 (fix de `dni` vía `gym_users`).
+  - Inventario: alta de ejercicio, upload de foto + video (200), proxy `/api/media/{id}`
+    devuelve `image/jpeg` y `video/mp4`, y borrado.
+- Smokes previos de la iteración: login manager, `/manager`, `/manager/caja`, socios/planes/
+  cobros/gastos/managers de admin.
 
 ---
 
 ## 12. Pendientes / roadmap
 
-1. **Mercado Pago**: checkout, webhook, suscripciones y conciliación.
-2. **Reconocimiento facial real**: cámara, embeddings y umbral configurable.
-3. **Emails**: invitaciones de managers, recuperación de contraseña y avisos de vencimiento.
-4. **Reportes**: exportación PDF/Excel y comprobantes descargables.
-5. **Gastos**: adjuntar factura (imagen/PDF).
-6. **Seguridad avanzada**: 2FA, expiración configurable, cifrado en reposo.
-7. **Staff**: acceso controlado a historia clínica para emergencias.
-8. **Multi-sede / múltiples puertas**.
-9. **Migrar a Postgres** cuando el volumen lo justifique (la capa de datos ya está
-   centralizada en `src/lib/server/*`).
+> Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-16):
+
+1. **Tests de aislamiento + CI**: `backend/src/test/` no existe (criterio de aceptación F0
+   incumplido); sin workflows en `.github/` (build backend + backoffice manual).
+2. **F3 app_movile**: SPA + Capacitor, cliente de API, caché de catálogo, portal del socio.
+   Sigue siendo el clon legado SvelteKit + SQLite.
+3. **F5 trainer**: UI móvil (mis socios, inventario, editor de rutina, sesiones) y `/rutina`
+   del socio; en el backoffice falta `/admin/trainers` y asignaciones en `/admin`.
+4. **F6 Mercado Pago/SaaS**: firma/IPN de webhook, OAuth `code→token`, job de cobro/renovación
+   SaaS y `POST /webhooks/saas`.
+5. **Backend**: exponer `audit_log`; endpoints de media de socio (`face`/`profile`) cableados
+   a `gym_users.photo_asset_id`; CSRF double-submit si el backoffice usa cookies para todo.
+6. **F7**: PostgreSQL/RLS, S3, reportes exportables, emails, 2FA.
+7. Reemplazar `scripts/` heredados del explorador (no los usa el backoffice actual).
 
 ---
 
-## 13. Notas de migración desde el SPA
+## 13. Notas de la migración F2 (2026-12-15)
 
-- `src/App.svelte` y `src/main.js` fueron reemplazados por rutas de SvelteKit.
-- El catálogo dejó de importarse como bundle de ~1.2 MB; ahora se carga desde SQLite.
-- Los packs de i18n (~5 MB) se sirven por API en lugar de importarse.
-- `exercises.js` conserva su API cliente y agrega `hydrateCatalogue(rows, aliases)`.
-- `IMG_BASE`/`GIF_BASE` pasaron a rutas absolutas (`/exercise-media/...`).
-- `vite.config.js` concentra la configuración de Kit; no hay `svelte.config.js`.
-- El explorador quedó en `/explorador` y embebido en `/socio/ejercicios`.
+- `src/lib/server/auth.js` reescrito: `authenticate()` async contra `/auth/login` + `/auth/me`;
+  cookies `httpOnly` `og_at`/`og_rt`; `sid` firmado con HMAC; `refreshSession`/`apiFetch`;
+  guards `requireUser`, `requireRole`, `requireOwner`. Sin `getDb()`.
+- `src/hooks.server.js`: lee `sid`, resuelve `/auth/me`, arma sedes
+  (`/owners/{id}/gyms` + claims) y valida la cookie `gymId`; envuelve `resolve` en contexto.
+- `src/lib/server/api.js`: `backendFetch` con JSON y `FormData`, `cookieValue`,
+  `runWithContext`/`currentContext` (`AsyncLocalStorage`).
+- `src/lib/server/gym.js` reescrito: usuarios, planes, membresías, pagos, accesos, caja,
+  gastos, reportes, catálogo, owner/MP/SaaS, inventario y media; todo por API.
+- Nuevos: `routes/owner/` (sedes + Mercado Pago + SaaS), `routes/admin/inventario/`
+  (CRUD + upload foto/video), `routes/api/media/[id]/+server.js` (proxy autenticado).
+- Layout: link **Mis sedes** en la topbar para owners; pestaña **Inventario** en el nav admin.
+- Explorador: `getCatalogue`/`getAliases`/`getLangPacks`/`getDetails` ahora en `gym.js`
+  contra `/api/v1/catalog`; `imgSrc`/`gifSrc` null-safe en `lib/openGym/exercises.js` y
+  guardas `{#if}` en `ExerciseRow.svelte`/`ExerciseDetail.svelte`.
+- Eliminados: `lib/server/db.js`, `schema.js`, `catalog.js`, `media.js`, `uploads.js`;
+  `routes/socio/*`, `routes/registro/*`, `routes/exercise-media/*`, `routes/uploads/*`;
+  `scripts/seed-db.mjs` (y `predev`/`db:seed`/`db:reset` de `package.json`).
+- Backend: `CatalogController /lang/{lang}` agrega `dict`; `BillingController /payments`
+  une `gym_users` para `dni` y agrega `shiftId`; `ReportsController dashboard` agrega
+  `newThisMonth`, `todayVisitsCount`, `yesterdayVisits`, `byPlan`, `last7`, `peakHour`;
+  `CashShiftController close` devuelve `payments` y `byMethod`.
+- `.env` / `.env.example`: `SESSION_SECRET` (+ `BACKEND_URL`); se quitó `MEDIA_DIR`.

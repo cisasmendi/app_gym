@@ -19,7 +19,7 @@ JWT HS256, access token 15 min, refresh opaco 30 días (solo se persiste su SHA-
 
 ### Clientes
 
-- **Backoffice (BFF)**: sin header. El refresh viaja en cookie `og_refresh` (`HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`, `Secure` si el request es HTTPS). El body del login no incluye el refresh.
+- **Backoffice (BFF)**: sin header. El backend emite el refresh en cookie `og_refresh` (`HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth`, `Secure` si el request es HTTPS) y el body del login no lo incluye. El BFF (`app_backoffice`) guarda access y refresh en sus propias cookies `httpOnly` (`og_at`/`og_rt`), manda `{refreshToken}` en el body de `/auth/refresh` y nunca expone el JWT al navegador (detalle en `docs/implementacion.md` §2).
 - **Móvil**: header `X-Client: mobile`. El refresh se devuelve en el body y para logout se manda en `X-Refresh-Token`.
 
 ```http
@@ -393,9 +393,14 @@ node scripts/export-catalog.mjs [ruta/app.db]
 
 ## 20. Pendientes conocidos
 
+> Estado consolidado por fase: `docs/plan-saas.md` §16.2 y §16.7.
+
 1. Webhook MP sin validación de firma/IPN y sin OAuth `code → token`.
-2. Facturación SaaS: solo endpoints; falta job de cobro/renovación.
+2. Facturación SaaS: solo endpoints; falta job de cobro/renovación y `POST /webhooks/saas`.
 3. Acceso facial: se registra el método, sin matching biométrico.
 4. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
 5. Reportes: falta serie temporal, export CSV y cierre contable mensual.
 6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
+7. `audit_log`: se escribe pero no hay endpoint de lectura.
+8. Media de socio (`face`/`profile`): `gym_users.photo_asset_id` existe pero ningún endpoint lo actualiza.
+9. Sin `backend/src/test/` (falta el test de aislamiento entre gyms del criterio F0).

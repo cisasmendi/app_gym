@@ -17,8 +17,12 @@ Se agrega el rol **personal trainer**, que organiza las rutinas de los socios de
 
 ## 2. Estado actual
 
-- `app_movile/` y `app_backoffice/` son **clones idénticos**: mismo `src`, mismo SQLite embebido (`node:sqlite`), mismo `package.json` (`opengym-gym-manager`). La separación todavía no comenzó.
-- `backend/` está **vacío**.
+> **Nota:** esta sección describe el punto de partida previo a F0 (10/12/2026). Para el estado real y vigente ver **§16**.
+
+Línea base previa a F0:
+
+- `app_movile/` y `app_backoffice/` eran **clones idénticos**: mismo `src`, mismo SQLite embebido (`node:sqlite`), mismo `package.json` (`opengym-gym-manager`). La separación todavía no había comenzado.
+- `backend/` estaba **vacío**.
 - Toda la lógica de negocio vive en `src/lib/server/*` de los fronts (`gym.js`, `auth.js`, `schema.js`, `catalog.js`, `uploads.js`, `media.js`).
 - El catálogo openGym (5.632 ejercicios, 11.264 filas i18n, 5.834 strings de UI) está sembrado en `app_movile/data/app.db` por `scripts/seed-db.mjs`.
 - En git, el proyecto raíz quedó borrado y las dos apps están sin trackear. **Primer paso: commit de baseline.**
@@ -29,7 +33,7 @@ Se agrega el rol **personal trainer**, que organiza las rutinas de los socios de
 
 | Tema | Decisión |
 |---|---|
-| Backend | Spring Boot 3.x (Java 21), dueño de toda la lógica de negocio |
+| Backend | Spring Boot 4.1.3 (Java 25), dueño de toda la lógica de negocio (plan original: Spring Boot 3.x / Java 21) |
 | Base de datos | SQLite ahora → PostgreSQL más adelante |
 | Aislamiento | Schema único con `gym_id` en todo dato de negocio. RLS se agrega en la fase PostgreSQL |
 | Jerarquía | Owner (cuenta SaaS) → Gyms (sedes) |
@@ -346,7 +350,7 @@ Documentación con springdoc-openapi en `/swagger-ui.html`.
 
 ### F0 — Esqueleto del backend
 
-Proyecto Spring Boot (Java 21), dependencias (`web`, `security`, `data-jpa`, `validation`, `sqlite-jdbc`, `hibernate-community-dialects`, `flyway`, `springdoc`), `ddl-auto=validate`, Flyway con el esquema v1 completo, `TenantFilter` + `TenantContext` + `TenantEntity`, seguridad JWT con login/refresh/logout, `CatalogSeeder` con el catálogo global, seed de un owner con dos gyms y usuarios de prueba, test de aislamiento entre gyms.
+Proyecto Spring Boot (Java 21 en el plan; implementado con Java 25 y Spring Boot 4.1.3), dependencias (`web`, `security`, `data-jpa`, `validation`, `sqlite-jdbc`, `hibernate-community-dialects`, `flyway`, `springdoc`), `ddl-auto=validate`, Flyway con el esquema v1 completo, `TenantFilter` + `TenantContext` + `TenantEntity`, seguridad JWT con login/refresh/logout, `CatalogSeeder` con el catálogo global, seed de un owner con dos gyms y usuarios de prueba, test de aislamiento entre gyms.
 
 **Criterio de aceptación:** login de los cinco roles, consulta del catálogo, y un test que falla si un usuario del gym A lee datos del gym B.
 
@@ -415,7 +419,7 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 
 ---
 
-## 16. Estado de implementación (actualizado 2026-12-15)
+## 16. Estado de implementación (actualizado 2026-12-16)
 
 > Documento de continuidad. Refleja lo que **realmente** existe en el repo, no el objetivo.
 
@@ -423,7 +427,7 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 
 | Fase | Estado | Detalle |
 |---|---|---|
-| F0 esqueleto backend | ✅ hecho | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). |
+| F0 esqueleto backend | ✅ hecho (🔶 test) | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). **Falta** el test automático de aislamiento entre gyms (`backend/src/test/` no existe). |
 | F1 dominio núcleo | ✅ hecho | Auth (login/refresh rotativo/logout/lockout), usuarios+`gym_users`, planes, membresías, pagos, caja, acceso/asistencia, gastos/recurrentes/categorías, reportes, auditoría. |
 | F2 backoffice BFF | ✅ hecho | Backoffice 100% API vía BFF: tokens en cookies `httpOnly` (`og_at`/`og_rt`), sesión firmada `sid`, sin SQLite. Selector de sede, `/owner` y `/admin/inventario` con upload de foto/video. |
 | F3 app_movile | ❌ sin empezar | Sigue siendo el clon original SvelteKit+SQLite. Sin SPA ni Capacitor. |
@@ -444,9 +448,16 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 **Pendientes backend:**
 - MP: verificar firma/IPN del webhook y hacer OAuth `code→token` real (hoy `accessToken` se carga a mano).
 - SaaS: job de facturación/renovación y webhook `/webhooks/saas`.
-- Exponer `audit_log`.
-- Endpoints de media de socio (`face`/`profile`) cableados a `gym_users.photo_asset_id`.
+- Exponer `audit_log` (se escribe pero no hay endpoint de lectura).
+- Endpoints de media de socio (`face`/`profile`) cableados a `gym_users.photo_asset_id`
+  (hoy el campo existe en la entidad pero ningún PATCH lo setea).
+- CSRF double-submit si el backoffice pasa a usar cookies para todo.
+- Tests de aislamiento (`backend/src/test/` no existe → criterio F0 incumplido) y CI en `.github/`.
 - `docs/api-backend.md` es el contrato vivo; mantenerlo sincronizado.
+
+**Pendientes backoffice:**
+- `/admin/trainers` con gestión de trainers y asignaciones (§12).
+- Reportes exportables / cierre contable (F7).
 
 ### 16.3 app_backoffice — F2 cerrado
 
@@ -480,17 +491,20 @@ npm run build
 $env:BACKEND_URL='http://localhost:8080'; $env:SESSION_SECRET='<hex>'; node build
 ```
 
-Smoke scripts (en `%TEMP%\opencode\`): `auth-smoke.ps1`, `catalog-smoke.ps1`, `media-inventory-smoke.ps1`, `billing-smoke.ps1`, `full-smoke.ps1`, `backend-gaps-smoke.ps1`, `backoffice-auth-smoke.mjs`.
+Smoke scripts (en `%TEMP%\opencode\`): `auth-smoke.ps1`, `catalog-smoke.ps1`, `media-inventory-smoke.ps1`, `billing-smoke.ps1`, `full-smoke.ps1`, `backend-gaps-smoke.ps1`, `backoffice-auth-smoke.mjs`, `bo-f2-smoke3.mjs` (E2E F2: login BFF, `/owner`, `/admin/inventario` + upload/proxy, `/payments`, catálogo).
 
 Credenciales demo (gym 1, owner 1, password `Demo1234!`): `owner@`, `admin@`, `manager@`, `trainer@`, `socio@demo.gym`. IDs backend: owner=1, admin=2, manager=3, trainer=4, socio=5.
 
 ### 16.6 Estado git
 
-`backend/`, `app_backoffice/`, `app_movile/` siguen **sin commit de baseline**. Antes de F2 conviene un commit de arranque para poder revisar diffs por fase.
+`backend/`, `app_backoffice/`, `app_movile/` siguen **sin commit de baseline**. Último commit conocido: `ee13767`. La migración F2 quedó **sin commitear**: muchos archivos modificados en `app_backoffice/` y `backend/` (Billing/Catalog/Reports/CashShift), borrados de la capa SQLite y rutas nuevas (`owner/`, `admin/inventario/`, `api/media/`). Conviene un commit de arranque para revisar diffs.
 
 ### 16.7 Próximos pasos (en orden)
 
-1. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y rutas `exercise-media`/`uploads`/`socio`/`registro` eliminados; selector de sede + `/owner` + `/admin/inventario` con foto/video.
-2. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.
+1. **Calidad**: tests de aislamiento entre gyms en `backend/src/test/` + CI (`.github/workflows`) con `mvnw package` y `npm run build`.
+2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y rutas `exercise-media`/`uploads`/`socio`/`registro` eliminados; selector de sede + `/owner` + `/admin/inventario` con foto/video.
 3. **F6**: firma de webhook MP + OAuth `code→token` + job SaaS.
-4. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.
+4. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.
+5. **F5 UI**: pantallas de trainer, `/rutina` del socio y `/admin/trainers` con asignaciones en el backoffice.
+6. **Quick wins backend**: exponer `audit_log` + media de socio (`face`/`profile`) + PATCH de `photo_asset_id`.
+7. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.
