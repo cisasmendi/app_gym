@@ -4,7 +4,7 @@
 // - Errores centralizados en ApiError con status/code/message/body.
 // - Media autenticada: fetch blob -> object URL cacheado.
 import {
-  getSession, updateTokens, clearSession, onSessionChange,
+  getSession, updateTokens, clearSession, onSessionChange, touchSession,
 } from './session.js'
 
 const RAW_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:8080').replace(/\/+$/, '')
@@ -110,6 +110,7 @@ export async function apiFetch (path, options = {}) {
   if (auth && !getSession().accessToken) {
     throw new ApiError('Iniciá sesión para continuar.', 401, 'unauthenticated')
   }
+  if (auth) touchSession()
 
   const send = async () => {
     const finalHeaders = { Accept: 'application/json', ...headers }

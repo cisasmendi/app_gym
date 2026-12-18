@@ -1,14 +1,16 @@
 <script>
   import { onMount } from 'svelte'
   import { auth } from '../../../lib/stores/auth.js'
-  import { apiGet } from '../../../lib/api/client.js'
+  import { apiGet, apiPost } from '../../../lib/api/client.js'
   import {
     money, dateOnly, dateTime, MEMBER_STATE, METHOD_LABEL, PAYMENT_STATUS,
   } from '../../../lib/gym.js'
 
   let loading = $state(true)
   let error = $state('')
+  let notice = $state('')
   let data = $state(null)
+  let payingPlanId = $state(null)
 
   const member = $derived(data?.member)
   const membership = $derived(member?.membership || null)
@@ -39,6 +41,31 @@
     }
   }
 
+  async function payWithMercadoPago (plan) {
+    const gymId = $auth.activeGymId
+    const userId = $auth.user?.userId
+    if (!gymId || !userId || payingPlanId) return
+    error = ''
+    notice = ''
+    payingPlanId = plan.id
+    try {
+      const pending = await apiPost(`/gyms/${gymId}/memberships`, {
+        userId,
+        planId: plan.id,
+        method: 'mercadopago',
+        status: 'pending',
+      })
+      if (!pending?.paymentId) throw new Error('No se pudo crear el pago pendiente.')
+      const pref = await apiPost(`/gyms/${gymId}/payments/${pending.paymentId}/mercadopago/preference`, {})
+      if (!pref?.initPoint) throw new Error('Mercado Pago no devolvió la URL de pago.')
+      notice = 'Redirigiendo a Mercado Pago…'
+      window.location.href = pref.initPoint
+    } catch (err) {
+      error = err?.message || 'No se pudo iniciar el pago con Mercado Pago.'
+      payingPlanId = null
+    }
+  }
+
   onMount(() => {
     load()
   })
@@ -51,6 +78,9 @@
       <div class="sub">Membresía, planes y comprobantes.</div>
     </div>
   </header>
+
+  {#if notice}<div class="alert ok">{notice}</div>{/if}
+  {#if error}<div class="alert error">{error}</div>{/if}
 
   {#if loading}
     <div class="empty">Cargando pagos…</div>
@@ -78,13 +108,18 @@
             <strong class="money">{money(plan.priceCents)}</strong>
           </div>
           {#if plan.description}<p class="sub" style="margin-top:6px">{plan.description}</p>{/if}
+          <button class="btn primary sm" style="margin-top:10px" type="button"
+                  disabled={payingPlanId === plan.id}
+                  onclick={() => payWithMercadoPago(plan)}>
+            {payingPlanId === plan.id ? 'Iniciando…' : 'Pagar con Mercado Pago'}
+          </button>
         </div>
       {/each}
     </div>
 
     <div class="alert" style="margin-top:12px">
-      Para pagar o renovar tu membresía, acercate a recepción o pedile al gimnasio que genere
-      el cobro por Mercado Pago. Cuando el pago se aprueba, tu membresía se extiende automáticamente.
+      El pago se confirma por webhook de Mercado Pago; al aprobarse, la membresía se activa o se
+      extiende automáticamente. Si la sede no tiene Mercado Pago conectado, acercate a recepción.
     </div>
 
     <section class="section"><h2>Historial de pagos</h2></section>

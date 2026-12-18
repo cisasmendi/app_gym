@@ -5,6 +5,11 @@
 
   const stats = $derived(data.stats)
   const maxDay = $derived(Math.max(1, ...stats.last7.map(row => row.n)))
+  const weekdayLabels = ['Dom', 'Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab']
+  const maxWeekday = $derived(Math.max(1, ...stats.byWeekday.map(row => row.n)))
+  const maxSlot = $derived(Math.max(1, ...stats.byHourSlot.map(row => row.n)))
+  const vsPrevIncome = $derived(stats.monthIncome - stats.prevMonthIncome)
+  const vsPrevExpenses = $derived(stats.monthExpenses - stats.prevMonthExpenses)
 </script>
 
 <main class="page wide">
@@ -30,6 +35,43 @@
     <div class="stat"><div class="k">Ingresos del mes</div><div class="n">{money(stats.monthIncome)}</div></div>
     <div class="stat"><div class="k">Gastos del mes</div><div class="n">{money(stats.monthExpenses)}</div></div>
     <div class="stat"><div class="k">Resultado del mes</div><div class="n" style={stats.monthNet < 0 ? 'color:var(--red)' : ''}>{money(stats.monthNet)}</div></div>
+  </div>
+
+  <div class="grid" style="margin-top:12px">
+    <div class="stat"><div class="k">Bajas del mes</div><div class="n">{stats.churnedThisMonth}</div><div class="h">Socios desactivados</div></div>
+    <div class="stat"><div class="k">Ingresos mes anterior</div><div class="n">{money(stats.prevMonthIncome)}</div><div class="h">{vsPrevIncome >= 0 ? '+' : ''}{money(vsPrevIncome)} vs mes actual</div></div>
+    <div class="stat"><div class="k">Gastos mes anterior</div><div class="n">{money(stats.prevMonthExpenses)}</div><div class="h">{vsPrevExpenses >= 0 ? '+' : ''}{money(vsPrevExpenses)} vs mes actual</div></div>
+    <div class="stat"><div class="k">Resultado mes anterior</div><div class="n">{money(stats.prevMonthNet)}</div><div class="h">Ingresos menos gastos</div></div>
+  </div>
+
+  <div class="grid two" style="margin-top:12px">
+    <section class="card">
+      <h2>Asistencia por dia de semana (30 dias)</h2>
+      <div class="bar-list" style="margin-top:14px">
+        {#each stats.byWeekday as row}
+          <div class="bar-row">
+            <span class="lbl">{weekdayLabels[row.weekday] || row.weekday}</span>
+            <div class="progress"><i style={'width:' + Math.round(row.n / maxWeekday * 100) + '%'}></i></div>
+            <span class="val">{row.n}</span>
+          </div>
+        {/each}
+        {#if !stats.byWeekday.length}<p class="note">Sin asistencias en el periodo.</p>{/if}
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Asistencia por franja horaria (30 dias)</h2>
+      <div class="bar-list" style="margin-top:14px">
+        {#each stats.byHourSlot as row}
+          <div class="bar-row">
+            <span class="lbl">{String(row.slot * 3).padStart(2, '0')}-{String(row.slot * 3 + 2).padStart(2, '0')} h</span>
+            <div class="progress"><i style={'width:' + Math.round(row.n / maxSlot * 100) + '%'}></i></div>
+            <span class="val">{row.n}</span>
+          </div>
+        {/each}
+        {#if !stats.byHourSlot.length}<p class="note">Sin asistencias en el periodo.</p>{/if}
+      </div>
+    </section>
   </div>
 
   <div class="grid two" style="margin-top:12px">
@@ -117,5 +159,6 @@
     <a class="btn sm" href="/admin/planes">Planes</a>
     <a class="btn sm" href="/admin/gastos">Gastos</a>
     <a class="btn sm" href="/admin/managers">Managers</a>
+    <a class="btn sm" href="/admin/trainers">Trainers</a>
   </div>
 </main>

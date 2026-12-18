@@ -161,6 +161,48 @@ export async function listManagers () {
   return (res.data.items || []).map(mapUser)
 }
 
+export async function listTrainers () {
+  const res = await gymApi('/users?role=TRAINER')
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapUser)
+}
+
+export async function listTrainerAssignments () {
+  const res = await gymApi('/trainer-assignments')
+  if (!res.ok) return []
+  return (res.data.items || []).map(row => ({
+    id: row.id,
+    trainer_user_id: row.trainerUserId,
+    socio_user_id: row.socioUserId,
+    trainer_name: row.trainerName,
+    socio_name: row.socioName,
+    active: row.active,
+    since: row.since,
+  }))
+}
+
+export async function assignTrainer ({ trainer_user_id, socio_user_id, active = true }) {
+  if (!Number(trainer_user_id) || !Number(socio_user_id)) return { error: 'Elegí trainer y socio.' }
+  const res = await gymApi('/trainer-assignments', {
+    method: 'POST',
+    body: {
+      trainerUserId: Number(trainer_user_id),
+      socioUserId: Number(socio_user_id),
+      active: active !== false,
+    },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo guardar la asignación.') }
+  return { ok: true }
+}
+
+export async function setTrainerAssignmentActive (assignment, active) {
+  return assignTrainer({
+    trainer_user_id: assignment.trainer_user_id,
+    socio_user_id: assignment.socio_user_id,
+    active,
+  })
+}
+
 // ---------------------------------------------------------------------------
 // Planes
 // ---------------------------------------------------------------------------
@@ -407,6 +449,40 @@ export async function closeShift (managerId, countedCents) {
   return { ok: true, difference: res.data && res.data.differenceCents }
 }
 
+const mapShiftRow = row => ({
+  id: row.id,
+  manager_id: row.managerId,
+  manager_name: row.managerName,
+  opened_at: row.openedAt,
+  closed_at: row.closedAt,
+  opening_cents: row.openingCents,
+  counted_cents: row.countedCents,
+  expected_cents: row.expectedCents,
+  difference_cents: row.differenceCents,
+  status: row.status,
+  notes: row.notes,
+})
+
+export async function listCashShifts ({ status = null, limit = 50 } = {}) {
+  const qs = new URLSearchParams()
+  if (status) qs.set('status', status)
+  qs.set('limit', limit)
+  const res = await gymApi(`/cash-shifts?${qs.toString()}`)
+  if (!res.ok) return []
+  return (res.data.items || []).map(mapShiftRow)
+}
+
+export async function correctCashShift (id, { counted_cents, reason }) {
+  if (!String(reason || '').trim()) return { error: 'El motivo de la corrección es obligatorio.' }
+  if (counted_cents == null) return { error: 'Ingresá el efectivo contado corregido.' }
+  const res = await gymApi(`/cash-shifts/${id}/correct`, {
+    method: 'POST',
+    body: { countedCents: Number(counted_cents), reason: String(reason).trim() },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo corregir el turno.') }
+  return { ok: true, shift: mapShiftRow(res.data || {}) }
+}
+
 export async function chargeAtCashier ({ managerId, userId, planId, method }) {
   if (!['cash', 'card', 'transfer', 'other'].includes(method)) return { error: 'Medio de pago inválido.' }
   const shift = await currentShift(managerId)
@@ -447,8 +523,12 @@ export async function listExpenses ({ from = null, to = null, limit = 200 } = {}
     supplier: row.supplier,
     method: row.method,
     expense_date: row.expenseDate,
-    invoice_path: null,
+    invoice_asset_id: row.invoiceAssetId ?? null,
+    invoice_path: row.invoiceAssetId ? `/api/media/${row.invoiceAssetId}` : null,
     recurring_id: row.recurringId,
+    admin_first: row.adminFirst ?? null,
+    admin_last: row.adminLast ?? null,
+    created_by: row.createdBy ?? null,
     created_at: row.createdAt,
   }))
 }
@@ -466,6 +546,7 @@ export async function createExpense (data, actorId = null) {
       supplier: data.supplier || null,
       method: data.method || null,
       expenseDate: isDate(data.expense_date) ? data.expense_date : todayISO(),
+      invoiceAssetId: data.invoice_asset_id ? Number(data.invoice_asset_id) : null,
       recurringId: data.recurring_id || null,
     },
   })
@@ -512,6 +593,23 @@ export async function generateRecurringExpenses (actorId = null) {
   const res = await gymApi('/expenses/recurring/generate', { method: 'POST' })
   if (!res.ok) return { error: errText(res, 'No se pudieron generar los gastos recurrentes.') }
   return { ok: true, created: res.data ? res.data.created : 0 }
+}
+
+export async function pendingRecurringExpenses () {
+  const res = await gymApi('/expenses/recurring/pending')
+  if (!res.ok) return { month: null, items: [] }
+  return {
+    month: res.data.month || null,
+    items: (res.data.items || []).map(row => ({
+      id: row.id,
+      category_id: row.categoryId,
+      category_name: row.categoryName,
+      description: row.description,
+      amount_cents: row.amountCents,
+      supplier: row.supplier,
+      day_of_month: row.dayOfMonth,
+    })),
+  }
 }
 
 export async function expenseTotal ({ from = null, to = null } = {}) {
@@ -576,6 +674,12 @@ export async function dashboardStats () {
     byPlan: d.byPlan || [],
     last7: d.last7 || [],
     peakHour: d.peakHour ?? null,
+    churnedThisMonth: d.churnedThisMonth || 0,
+    byWeekday: d.byWeekday || [],
+    byHourSlot: d.byHourSlot || [],
+    prevMonthIncome: d.prevMonthIncomeCents || 0,
+    prevMonthExpenses: d.prevMonthExpensesCents || 0,
+    prevMonthNet: d.prevMonthNetCents || 0,
     today: d.date || todayISO(),
     month: (d.date || todayISO()).slice(0, 7),
   }
@@ -726,6 +830,26 @@ export async function mpStatus (ownerId = null) {
   const res = await ownerApi(ownerId, '/mercadopago')
   if (!res.ok || !res.data) return { connected: false }
   return res.data
+}
+
+export async function mpConnectUrl (ownerId = null) {
+  const res = await ownerApi(ownerId, '/mercadopago/connect-url')
+  if (!res.ok || !res.data || !res.data.url) {
+    return { error: errText(res, 'Mercado Pago OAuth no está configurado en el backend.') }
+  }
+  return { url: res.data.url, state: res.data.state }
+}
+
+export async function completeMpOAuth (ownerId, code, state) {
+  if (!String(code || '').trim() || !String(state || '').trim()) {
+    return { error: 'Faltan code y state del callback de Mercado Pago.' }
+  }
+  const res = await ownerApi(ownerId, '/mercadopago/oauth/callback', {
+    method: 'POST',
+    body: { code: String(code).trim(), state: String(state).trim() },
+  })
+  if (!res.ok) return { error: errText(res, 'No se pudo completar la conexión con Mercado Pago.') }
+  return { ok: true }
 }
 
 export async function connectMp (ownerId, data) {

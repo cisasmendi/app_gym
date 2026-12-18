@@ -4,6 +4,7 @@
   import { goto } from '$app/navigation'
   import { auth, logout, refreshMe, selectGym } from '../lib/stores/auth.js'
   import { setUnauthorizedHandler } from '../lib/api/client.js'
+  import { clearSession, isSessionIdle, touchSession } from '../lib/api/session.js'
   import { initDeepLinks } from '../lib/native/deeplinks.js'
   import { initPush } from '../lib/native/push.js'
 
@@ -35,6 +36,23 @@
     setUnauthorizedHandler(() => {
       goto('/login')
     })
+    const checkIdle = () => {
+      if (isSessionIdle()) {
+        clearSession()
+        goto('/login', { replaceState: true })
+      }
+    }
+    const onActivity = () => touchSession()
+    const activityEvents = ['pointerdown', 'keydown', 'touchstart']
+    for (const name of activityEvents) window.addEventListener(name, onActivity, { passive: true })
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        if (isSessionIdle()) checkIdle()
+        else touchSession()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    const idleTimer = setInterval(checkIdle, 60 * 1000)
     const stopLinks = initDeepLinks(path => { goto(path) })
     refreshMe().then(() => {
       if (typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.()) {
@@ -42,6 +60,9 @@
       }
     })
     return () => {
+      clearInterval(idleTimer)
+      for (const name of activityEvents) window.removeEventListener(name, onActivity)
+      document.removeEventListener('visibilitychange', onVisibility)
       Promise.resolve(stopLinks).then(fn => fn?.()).catch(() => {})
     }
   })

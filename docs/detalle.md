@@ -10,7 +10,7 @@
 
 Aplicación para gestionar un gimnasio con tres tipos de usuario:
 
-- **Socio (usuario):** se registra con fotos, paga su membresía con Mercado Pago, consulta el vencimiento de su plan y su historial de asistencias. Ingresa al gimnasio mediante reconocimiento facial.
+- **Socio (usuario):** se registra con fotos, paga su membresía con Mercado Pago, consulta el vencimiento de su plan y su historial de asistencias. En la v1.0 ingresa al gimnasio de forma manual autorizada por el manager (el reconocimiento facial biométrico queda fuera de alcance).
 - **Manager:** controla el ingreso de personas y registra cobros en caja (efectivo y otros medios).
 - **Administrador:** ve estadísticas e informes financieros, registra gastos y crea usuarios manager.
 
@@ -63,6 +63,8 @@ Aplicación para gestionar un gimnasio con tres tipos de usuario:
 **HU-02: Carga de fotos para reconocimiento facial**
 > Como **socio**, quiero tomarme varias fotos de mi rostro desde la app, para que el sistema pueda reconocerme al ingresar.
 
+> **Nota (18/12/2026):** las fotos faciales se conservan con su consentimiento, pero el reconocimiento facial biométrico está fuera de alcance en la v1.0; no habilitan acceso automático.
+
 **Criterios de aceptación:**
 - [ ] La app solicita acceso a la cámara y permite tomar entre 3 y 5 fotos.
 - [ ] La app valida que haya exactamente un rostro, bien iluminado y de frente; si no cumple, pide repetir la foto.
@@ -89,6 +91,8 @@ Aplicación para gestionar un gimnasio con tres tipos de usuario:
 
 **HU-05: Ingreso por reconocimiento facial**
 > Como **socio**, quiero ingresar al gimnasio solo mostrando mi rostro a la cámara de la entrada, para no tener que llevar credencial ni usar el celular.
+
+> **Nota (18/12/2026): fuera de alcance en la versión 1.0.** El ingreso de esta versión se resuelve de forma manual por el manager (`/access/scan`); la app permite cargar fotos faciales y gestionar consentimiento, pero no hay matching biométrico ni apertura automática de torniquete.
 
 **Criterios de aceptación:**
 - [ ] La cámara de la entrada identifica al socio en menos de 3 segundos.
@@ -361,3 +365,4 @@ Aplicación para gestionar un gimnasio con tres tipos de usuario:
 - Venta de productos (suplementos, indumentaria) en el punto de venta.
 - Rutinas de entrenamiento personalizadas.
 - Facturación electrónica automática.
+- Reconocimiento facial biométrico y control automático de acceso: fuera de alcance de la v1.0; el ingreso se registra de forma manual por el manager.

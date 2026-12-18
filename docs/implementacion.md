@@ -384,7 +384,8 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
 
 ## 12. Pendientes / roadmap
 
-> Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-18):
+> Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-18).
+> Auditoría de cumplimiento de HU y brechas API↔front: ver **§15**.
 
 1. ~~Tests de aislamiento + CI~~: **hecho**. `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5) y
    `F3SocioApiTest` (8); CI con backend (`mvnw test` + `package`), backoffice y app_movile (`npm ci` + build).
@@ -464,3 +465,86 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
   `MediaService.createdBy` + bloqueo de lectura de fotos `face/profile` ajenas para `SOCIO`,
   alcance por rol en `GymUsersController`/`BillingController`/`AttendanceController`/`RoutinesController`,
   `CorsConfig` (`APP_CORS_ORIGINS`). Tests: `F3SocioApiTest` (8).
+
+---
+
+## 15. Auditoría de cumplimiento (2026-12-18, actualizada)
+
+Revisión contra `docs/detalle.md` (HU-01 a HU-29 y NFR) y contra los endpoints reales
+de los controllers. Estado tras la iteración F8: **HU-01, 08, 11, 15, 16, 17, 19, 24, 26 y 28
+cerradas**; quedan parciales por servicios transversales (emails, 2FA, preapproval, backup y
+notificaciones push/background). HU-05 (reconocimiento facial) sigue **fuera de alcance v1.0**.
+
+### 15.1 Resumen por historia de usuario
+
+| HU | Estado | Observación |
+|---|---|---|
+| HU-01 registro socio | ✅ | `GET /auth/gyms` + `POST /auth/register` público (email/DNI únicos → 409, consentimiento obligatorio); móvil `/register`, con estado `pending_photos`. Sin verificación de email (requiere SMTP). |
+| HU-02 carga fotos faciales | 🔶 | `GET/POST/DELETE /me/photos?kind=face|profile` (máx 5) y estado `pending_photos → active` al subir una foto `face`. Falta validar rostro único/luz/frente y mínimo 3; el backend activa con 1. |
+| HU-03 foto de perfil | 🔶 | Subida cámara/galería OK y reemplazo de foto anterior. Sin recorte cuadrado automático. |
+| HU-04 inicio de sesión | 🔶 | Login email/username, bloqueo 5 intentos/15 min, JWT 15 min + refresh 30 días. Se agregaron `POST /auth/forgot-password` (token de un uso, 30 min, guardado como SHA-256) y `POST /auth/reset-password`, más pantallas móviles `/forgot-password` y `/reset-password`. Sin envío de email: en dev el token se expone con `app.auth.expose-reset-token=true`. |
+| HU-05 ingreso facial | ⏭️ | **Fuera de alcance v1.0** (decisión de versión): sin matching biométrico; solo se registra el intento/método. El acceso es manual vía `/access/scan`. Las fotos faciales y el consentimiento del socio se mantienen para una versión futura. |
+| HU-06 ingreso manual | 🔶 | Búsqueda por nombre/DNI y scan OK; queda registrado quién autorizó. Sin confirmación especial explícita para membresía vencida. |
+| HU-07 panel en vivo | 🔶 | `occupancy`/`today`/`attempts` y check-out OK en backoffice. Sin tiempo real (solo refresco). |
+| HU-08 planes disponibles | ✅ | `/plans` + `/admin/planes` + `/socio/pagos`. |
+| HU-09 pagar con MP | 🔶 | Backend: preferencia real (`/payments/{id}/mercadopago/preference`) + webhook firmado que activa/extiende membresía. App móvil `/socio/pagos` crea el pago pendiente y redirige al checkout MP (socio solo puede crear su propio pago `pending`). Sin comprobante PDF/email. |
+| HU-10 débito automático | ❌ | Sin preapproval/suscripción real ni activación/cancelación desde la app. |
+| HU-11 estado y vencimiento | ✅ | `/members/{userId}`, estados `active|expiring|grace|expired`, días restantes; panel `/socio`. |
+| HU-12 historial de pagos | 🔶 | Listado en `/socio/pagos` con fecha/monto/plan/medio/estado. Sin descarga de comprobante PDF. |
+| HU-13 cobro en caja | 🔶 | `POST /memberships` con cash/card/transfer/other/mercadopago y registro de manager. Método "Otro" no configurable por admin. Sin comprobante imprimible/email. |
+| HU-14 cierre de caja | 🔶 | Abrir/cerrar turno, total por medio, esperado y diferencia; `/manager/caja`. Turno cerrado inmutable; `POST /cash-shifts/{id}/correct` (solo ADMIN, motivo obligatorio, auditado `cash.correct`) y pantalla `/admin/caja`. Sin notificación automática al admin por diferencia. |
+| HU-15 anular/corregir cobro | ✅ | `POST /payments/{id}/void` exige motivo y revierte membresía; no-ADMIN solo puede anular pagos de su propio turno abierto (mismo turno), ADMIN anula fuera de turno. Auditado y conserva registro (`voided_*`). |
+| HU-16 ver asistencias | ✅ | `/attendance/members/{userId}?from&to`; `/socio/asistencias` con filtros semana/mes/todo y total de visitas. |
+| HU-17 registro automático | ✅ | `attendance` + `access_attempts`; sin edición/borrado desde la app. |
+| HU-18 crear manager | 🔶 | Alta y permisos por rol OK. Sin invitación por email (password se define al crear). |
+| HU-19 desactivar manager | ✅ | `/users/{id}/deactivate` + revalidación en cada request; historial conservado. |
+| HU-20 dashboard | 🔶 | `/reports/dashboard` suma `churnedThisMonth`, `byWeekday`, `byHourSlot`, `prevMonth*` y el panel `/admin` los muestra (bajas, día de semana, franja, comparativa). El dashboard usa ventanas fijas (mes/30 días/7 días), sin filtro arbitrario de rango. |
+| HU-21 informe de ingresos | ✅ | Endpoints `/reports/income` y `/payments` con manager/medio/anulados; `/admin/cobros` + exportación por rango. |
+| HU-22 gastos y resultado | ✅ | Dashboard con ingresos, gastos, resultado del mes y comparativa contra el mes calendario anterior (`prevMonthIncomeCents`/`prevMonthExpensesCents`/`prevMonthNetCents`). |
+| HU-23 exportar informes | 🔶 | `GET /reports/export?report=income|expenses|attendance&format=csv|pdf&from=&to=` (ADMIN/MANAGER) + proxy BFF `/api/reports/export` y botones en `/admin/cobros` y `/admin/gastos`. Respeta el rango; genera CSV y PDF propio; falta XLSX nativo. |
+| HU-24 registrar gasto | ✅ | CRUD categorías/gastos; `/admin/gastos` sube foto o PDF de factura (`kind=invoice`, máx 5 MB), la vincula (`invoiceAssetId`) y permite verla. |
+| HU-25 gastos recurrentes | 🔶 | CRUD + `POST /expenses/recurring/generate` y `GET /expenses/recurring/pending`; `/admin/gastos` muestra aviso con los recurrentes del mes aún no cargados. Sin cron/email/push automático. |
+| HU-26 consentimiento biometría | ✅ | `consent_at`/`consent_version`, retiro borra fotos `face` y vuelve a `pending_photos`; `/socio/perfil` muestra texto y versión antes de aceptar/cargar fotos y bloquea la carga sin consentimiento. |
+| HU-27 protección de datos | 🔶 | Tokens MP cifrados AES-GCM; media (`face`, `profile`, `invoice`… ) cifrada AES-256-GCM en reposo (`OGENC1`, clave `MEDIA_ENCRYPTION_KEY`/`app.media.encryption-key`, legacy plano compatible) y cada lectura registra `media.access` en `audit_log`. TLS queda a cargo del proxy; managers de la sede aún pueden leer media por rol. |
+| HU-28 eliminación de cuenta | ✅ | `DELETE /gyms/{gymId}/me` (solo SOCIO): borra fotos/media propios, anonimiza identidad (email `deleted-*`, DNI/telefono/nombre), desactiva vínculo, revoca sesiones y conserva registros contables anonimizados; auditado `account.delete`. UI en `/socio/perfil`. |
+| HU-29 roles y auth segura | 🔶 | JWT + `TenantFilter` revalida rol/tenencia; guards por rol en backoffice y móvil; expiración por inactividad de 30 min en app móvil (actividad en `client.js`, guard en `+layout.js`, timer/eventos en `+layout.svelte`). Sin 2FA. |
+
+### 15.2 Requisitos no funcionales
+
+- Offline de acceso: ❌ (solo catálogo offline en IndexedDB del móvil).
+- Backup diario de base: ❌ sin script/configuración.
+- Reconocimiento facial < 3 s: ⏭️ fuera de alcance v1.0 (matching biométrico); el ingreso es manual.
+- Auditoría: se escribe `audit_log` y se agregó lectura `GET /gyms/{gymId}/audit?action=&entity=&limit=` (solo ADMIN).
+- Emails transaccionales (invitación, recuperación, vencimientos, comprobantes): ❌ sin SMTP ni servicio.
+
+### 15.3 Brechas contrato API ↔ frontends
+
+| Tema | Backend | Front |
+|---|---|---|
+| `/admin/trainers` | `GET /trainers`, `GET/POST /trainer-assignments` existen | ✅ pantalla `/admin/trainers` (alta trainer, asignación y activar/desactivar) + nav. |
+| OAuth Mercado Pago | `GET .../mercadopago/connect-url`, `POST .../mercadopago/oauth/callback` existen | ✅ `/owner` botón OAuth y `/owner/mp-callback` (`code`/`state`); se mantiene carga manual como fallback. |
+| Checkout MP socio | `POST .../payments/{id}/mercadopago/preference` existe | ✅ `/socio/pagos` crea pago pendiente y redirige `initPoint`. |
+| Informe ingresos | `GET /reports/income` existe | ✅ `/admin/cobros` usa `/payments` y exporta por `report=income`; `/reports/income` sigue disponible en API. |
+| Factura de gasto | campo `invoiceAssetId` en `POST /expenses` | ✅ `/admin/gastos` sube `kind=invoice` y muestra link. |
+| Anulación por turno | `POST /payments/{id}/void` restringe a turno abierto propio / ADMIN | ✅ alineado a HU-15. |
+| Corrección de turno cerrado | `POST /cash-shifts/{id}/correct` (ADMIN + motivo) | ✅ `/admin/caja`. |
+| Registro/recuperación/baja | endpoints públicos y `/me` DELETE implementados | ✅ páginas móviles `/register`, `/forgot-password`, `/reset-password` y baja en `/socio/perfil`. |
+
+### 15.4 Alineación verificada
+
+- Backoffice (`src/lib/server/gym.js`): `gymApi`/`ownerApi`/`catalogApi`/`apiFetch` apuntan a rutas
+  existentes en los controllers; no se detectaron llamadas a endpoints inexistentes.
+- App móvil (`src/lib/api/client.js` y rutas): todas las llamadas calzan con mappings backend
+  (`/auth/*`, `/gyms/{id}/me*`, `/members`, `/payments`, `/plans`, `/attendance`, `/routines`,
+  `/trainer-assignments`, `/exercises`, `/media`, `/catalog`).
+- Auth coherente: BFF con cookies `httpOnly` + sesión `sid`; móvil con Bearer + refresh single-flight.
+- Tests backend: `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5), `F3SocioApiTest` (8) y
+  `F8FeaturesApiTest` (7) → 30/30 verdes; builds de `app_movile` y `app_backoffice` OK.
+
+### 15.5 Prioridad sugerida (restante)
+
+1. Servicios transversales: SMTP/emails (verificación, recuperación, invitación, comprobantes y avisos), notificaciones push de vencimiento y diferencia de caja.
+2. HU-10: preapproval/suscripción real Mercado Pago y activación/cancelación desde la app.
+3. HU-29: 2FA para administradores.
+4. Comprobantes PDF/email (HU-09/12/13) y XLSX en exportables (HU-23).
+5. Backup diario, endpoint/panel de auditoría con filtros UI, y validaciones de calidad de foto (HU-02/03).

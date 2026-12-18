@@ -279,6 +279,62 @@ public class MeController {
         return body;
     }
 
+    /**
+     * HU-28: el socio elimina su cuenta y datos. Borra fotos faciales/perfil, anonimiza la
+     * identidad global y conserva los registros contables/asistencias asociados al userId.
+     */
+    @DeleteMapping
+    @Transactional
+    public Map<String, Object> deleteAccount() {
+        long gymId = TenantContext.requireGymId();
+        long userId = TenantContext.requireUserId();
+        if (!"SOCIO".equals(TenantContext.role())) {
+            throw new TenantContext.ForbiddenException("Solo un socio puede eliminar su cuenta desde la app");
+        }
+        Map<String, Object> member = memberRow(gymId, userId);
+        if (member == null) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Usuario no pertenece a la sede");
+        }
+        List<Long> mediaIds = new ArrayList<>(jdbc.queryForList("""
+                select id from media_assets
+                where gym_id = ? and created_by = ? and kind in ('face', 'profile')""",
+                Long.class, gymId, userId));
+        Object profileId = member.get("photoAssetId");
+        if (profileId instanceof Number number) {
+            long pid = number.longValue();
+            if (!mediaIds.contains(pid)) {
+                mediaIds.add(pid);
+            }
+        }
+        for (Long mediaId : mediaIds) {
+            try {
+                mediaService.delete(gymId, mediaId);
+            } catch (ResponseStatusException ignored) {
+                // la referencia ya podia estar borrada
+            }
+        }
+        String now = Dates.now();
+        String anonymousEmail = "deleted-" + userId + "-" + System.currentTimeMillis() + "@deleted.local";
+        jdbc.update("""
+                update users set email = ?, first_name = 'Usuario', last_name = 'Eliminado',
+                  phone = null, birth_date = null, password_hash = '!', status = 'deleted',
+                  failed_attempts = 0, locked_until = null
+                where id = ?""", anonymousEmail, userId);
+        jdbc.update("""
+                update gym_users set active = 0, status = 'deleted', consent_at = null, consent_version = null,
+                  photo_asset_id = null, medical_conditions = null, medications = null, allergies = null,
+                  medical_notes = null, medical_updated_at = null, version = version + 1
+                where gym_id = ? and user_id = ?""", gymId, userId);
+        jdbc.update("update refresh_tokens set revoked_at = ? where user_id = ? and revoked_at is null",
+                now, userId);
+        audit(gymId, userId, "account.delete", "user", String.valueOf(userId));
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("ok", true);
+        result.put("deleted", true);
+        result.put("removedMedia", mediaIds.size());
+        return result;
+    }
+
     private Map<String, Object> profileRow(long gymId, long userId) {
         List<Map<String, Object>> rows = jdbc.query("""
                 select u.id, u.email, u.first_name, u.last_name, u.phone, u.birth_date, u.created_at,

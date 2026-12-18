@@ -1,18 +1,26 @@
 package com.opengym.finance;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import com.opengym.tenancy.TenantContext;
 import com.opengym.util.Dates;
 
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 /** Reportes basicos de la sede: ingresos por metodo, gastos y panel del dia. */
 @RestController
@@ -176,6 +184,49 @@ public class ReportsController {
         body.put("byPlan", byPlan);
         body.put("peakHour", peakHour);
 
+        // HU-20: bajas del mes (socios desactivados) y asistencia por dia de semana / franja.
+        String monthEndIso = Dates.addDays(Dates.addMonths(monthStart, 1), -1) + "T23:59:59.999Z";
+        body.put("churnedThisMonth", count("""
+                select count(*) from audit_log
+                where gym_id = ? and action = 'user.deactivate' and at >= ? and at <= ?""",
+                gymId, monthStartIso, monthEndIso));
+        body.put("byWeekday", jdbc.query("""
+                select cast(strftime('%w', substr(check_in_at, 1, 10)) as integer) as weekday, count(*) as n
+                from attendance where gym_id = ? and check_in_at >= ?
+                group by weekday order by weekday""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("weekday", rs.getInt("weekday"));
+                    row.put("n", rs.getLong("n"));
+                    return row;
+                }, gymId, Dates.addDays(today, -30) + "T00:00:00Z"));
+        body.put("byHourSlot", jdbc.query("""
+                select cast(substr(check_in_at, 12, 2) as integer) / 3 as slot, count(*) as n
+                from attendance where gym_id = ? and check_in_at >= ?
+                group by slot order by slot""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("slot", rs.getInt("slot"));
+                    row.put("n", rs.getLong("n"));
+                    return row;
+                }, gymId, Dates.addDays(today, -30) + "T00:00:00Z"));
+
+        // HU-22: comparativa contra el mes calendario anterior.
+        String prevMonthStart = Dates.addMonths(monthStart, -1);
+        String prevMonthStartIso = prevMonthStart + "T00:00:00Z";
+        String prevMonthEndIso = Dates.addDays(monthStart, -1) + "T23:59:59.999Z";
+        long prevIncome = money("""
+                select coalesce(sum(amount_cents), 0) from payments
+                where gym_id = ? and status = 'approved' and created_at >= ? and created_at <= ?""",
+                gymId, prevMonthStartIso, prevMonthEndIso);
+        long prevExpenses = money("""
+                select coalesce(sum(amount_cents), 0) from expenses
+                where gym_id = ? and expense_date >= ? and expense_date <= ?""",
+                gymId, prevMonthStart, Dates.addDays(monthStart, -1));
+        body.put("prevMonthIncomeCents", prevIncome);
+        body.put("prevMonthExpensesCents", prevExpenses);
+        body.put("prevMonthNetCents", prevIncome - prevExpenses);
+
         body.put("recentPayments", jdbc.query("""
                 select p.id, p.amount_cents, p.method, p.created_at, u.first_name, u.last_name
                 from payments p join users u on u.id = p.user_id
@@ -229,6 +280,129 @@ public class ReportsController {
         body.put("byDay", byDay);
         body.put("byMethod", byMethod);
         return body;
+    }
+
+    /** HU-23: exportables de ingresos, gastos y asistencias en CSV o PDF. */
+    @GetMapping("/export")
+    public ResponseEntity<byte[]> export(
+            @RequestParam("report") String report,
+            @RequestParam(name = "format", defaultValue = "csv") String format,
+            @RequestParam(name = "from", required = false) String from,
+            @RequestParam(name = "to", required = false) String to) {
+
+        TenantContext.requireRole("ADMIN", "MANAGER");
+        long gymId = TenantContext.requireGymId();
+        String[] range = resolveRange(from, to);
+        String kind = report == null ? "" : report.trim().toLowerCase(Locale.ROOT);
+        String fmt = format == null ? "csv" : format.trim().toLowerCase(Locale.ROOT);
+        if (!List.of("csv", "pdf").contains(fmt)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Formato de exportacion invalido (csv|pdf)");
+        }
+
+        String title;
+        String subtitle = "Periodo " + range[0].substring(0, 10) + " a " + range[1].substring(0, 10);
+        List<String> headers;
+        List<List<String>> rows = new ArrayList<>();
+        switch (kind) {
+            case "income" -> {
+                title = "Informe de ingresos";
+                headers = List.of("ID", "Fecha", "Socio", "DNI", "Plan", "Medio", "Estado", "Monto");
+                jdbc.query("""
+                        select p.id, p.created_at, u.first_name, u.last_name, gu.dni, pl.name as plan_name,
+                               p.method, p.status, p.amount_cents
+                        from payments p
+                        join users u on u.id = p.user_id
+                        left join gym_users gu on gu.gym_id = p.gym_id and gu.user_id = p.user_id
+                        left join plans pl on pl.id = p.plan_id
+                        where p.gym_id = ? and p.created_at >= ? and p.created_at <= ?
+                        order by p.created_at desc""",
+                        rs -> {
+                            rows.add(List.of(
+                                    String.valueOf(rs.getLong("id")),
+                                    rs.getString("created_at"),
+                                    ((rs.getString("first_name") == null ? "" : rs.getString("first_name")) + " "
+                                            + (rs.getString("last_name") == null ? "" : rs.getString("last_name")))
+                                            .trim(),
+                                    nullToEmpty(rs.getString("dni")),
+                                    nullToEmpty(rs.getString("plan_name")),
+                                    nullToEmpty(rs.getString("method")),
+                                    nullToEmpty(rs.getString("status")),
+                                    moneyText(rs.getLong("amount_cents"))));
+                        }, gymId, range[0], range[1]);
+            }
+            case "expenses" -> {
+                title = "Informe de gastos";
+                headers = List.of("ID", "Fecha", "Categoria", "Descripcion", "Proveedor", "Medio", "Monto");
+                jdbc.query("""
+                        select e.id, e.expense_date, c.name as category_name, e.description, e.supplier,
+                               e.method, e.amount_cents
+                        from expenses e left join expense_categories c on c.id = e.category_id
+                        where e.gym_id = ? and e.expense_date >= ? and e.expense_date <= ?
+                        order by e.expense_date desc, e.id desc""",
+                        rs -> {
+                            rows.add(List.of(
+                                    String.valueOf(rs.getLong("id")),
+                                    rs.getString("expense_date"),
+                                    nullToEmpty(rs.getString("category_name")),
+                                    nullToEmpty(rs.getString("description")),
+                                    nullToEmpty(rs.getString("supplier")),
+                                    nullToEmpty(rs.getString("method")),
+                                    moneyText(rs.getLong("amount_cents"))));
+                        }, gymId, range[0].substring(0, 10), range[1].substring(0, 10));
+            }
+            case "attendance" -> {
+                title = "Informe de asistencias";
+                headers = List.of("ID", "Entrada", "Salida", "Socio", "DNI", "Metodo");
+                jdbc.query("""
+                        select a.id, a.check_in_at, a.check_out_at, u.first_name, u.last_name, gu.dni,
+                               a.method_in
+                        from attendance a
+                        join users u on u.id = a.user_id
+                        left join gym_users gu on gu.gym_id = a.gym_id and gu.user_id = a.user_id
+                        where a.gym_id = ? and a.check_in_at >= ? and a.check_in_at <= ?
+                        order by a.check_in_at desc""",
+                        rs -> {
+                            rows.add(List.of(
+                                    String.valueOf(rs.getLong("id")),
+                                    rs.getString("check_in_at"),
+                                    nullToEmpty(rs.getString("check_out_at")),
+                                    ((rs.getString("first_name") == null ? "" : rs.getString("first_name")) + " "
+                                            + (rs.getString("last_name") == null ? "" : rs.getString("last_name")))
+                                            .trim(),
+                                    nullToEmpty(rs.getString("dni")),
+                                    nullToEmpty(rs.getString("method_in"))));
+                        }, gymId, range[0], range[1]);
+            }
+            default -> throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+                    "Reporte invalido (income|expenses|attendance)");
+        }
+
+        byte[] content;
+        MediaType mediaType;
+        String extension;
+        if ("pdf".equals(fmt)) {
+            content = ReportExporter.pdf(title, subtitle, headers, rows);
+            mediaType = MediaType.APPLICATION_PDF;
+            extension = "pdf";
+        } else {
+            content = ReportExporter.csv(headers, rows);
+            mediaType = new MediaType("text", "csv", StandardCharsets.UTF_8);
+            extension = "csv";
+        }
+        String filename = kind + "-" + range[0].substring(0, 10) + "-" + range[1].substring(0, 10) + "." + extension;
+        return ResponseEntity.ok()
+                .contentType(mediaType)
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        ContentDisposition.attachment().filename(filename).build().toString())
+                .body(content);
+    }
+
+    private static String nullToEmpty(String value) {
+        return value == null ? "" : value;
+    }
+
+    private static String moneyText(long cents) {
+        return String.format(Locale.ROOT, "%.2f", cents / 100.0);
     }
 
     private int count(String sql, Object... args) {

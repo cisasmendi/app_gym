@@ -53,7 +53,11 @@
     </form>
 
     <p class="small dim auth-alt">
-      Las cuentas las crea el gimnasio desde el backoffice. ¿No tenés acceso? Consultá en recepción.
+      ¿No tenés cuenta? <a class="link" href="/register">Registrate</a> · <a class="link" href="/forgot-password">Olvidé mi contraseña</a>
+    </p>
+
+    <p class="small dim auth-alt">
+      Las cuentas también las crea el gimnasio desde el backoffice. ¿No tenés acceso? Consultá en recepción.
     </p>
 
     <div class="demo-box">

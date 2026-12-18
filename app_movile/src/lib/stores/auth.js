@@ -105,6 +105,40 @@ export async function login (identifier, password) {
   }
 }
 
+/** Sedes activas para el registro publico (HU-01). */
+export async function publicGyms () {
+  const data = await apiFetch('/auth/gyms', { auth: false })
+  return Array.isArray(data?.items) ? data.items : []
+}
+
+/** HU-01: crea la cuenta de socio; luego el caller inicia sesion. */
+export async function register (payload) {
+  return apiFetch('/auth/register', {
+    method: 'POST',
+    auth: false,
+    headers: { 'X-Client': 'mobile' },
+    body: payload,
+  })
+}
+
+/** HU-04: solicita recuperacion de contrasena (respuesta generica). */
+export async function forgotPassword (email) {
+  return apiFetch('/auth/forgot-password', {
+    method: 'POST',
+    auth: false,
+    body: { email: String(email || '').trim() },
+  })
+}
+
+/** HU-04: define nueva contrasena con token de un solo uso. */
+export async function resetPassword (token, password) {
+  return apiFetch('/auth/reset-password', {
+    method: 'POST',
+    auth: false,
+    body: { token: String(token || '').trim(), password: String(password || '') },
+  })
+}
+
 /** Revalida la sesión contra /auth/me al arrancar la app. */
 export async function refreshMe () {
   if (!hasSession()) {

@@ -107,6 +107,46 @@ public class MercadoPagoController {
 
         TenantContext.require().ownerId();
         Map<String, Object> payment = findPayment(ownerId, paymentId);
+        return createPreference(ownerId, paymentId, payment);
+    }
+
+    /** HU-09: el socio o el staff genera la preferencia de un pago pendiente de su sede. */
+    @PostMapping("/gyms/{gymId}/payments/{paymentId}/mercadopago/preference")
+    public Map<String, Object> preferenceForGym(@PathVariable("gymId") long gymId,
+            @PathVariable("paymentId") long paymentId) {
+        long tenantGymId = TenantContext.requireGymId();
+        Long actor = TenantContext.requireUserId();
+        List<Map<String, Object>> rows = jdbc.query("""
+                select p.id, p.user_id, p.amount_cents, p.method, p.status, pl.name as plan_name,
+                       g.owner_id
+                from payments p
+                join gyms g on g.id = p.gym_id
+                left join plans pl on pl.id = p.plan_id
+                where p.id = ? and p.gym_id = ?""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("userId", rs.getLong("user_id"));
+                    row.put("amount_cents", rs.getLong("amount_cents"));
+                    row.put("method", rs.getString("method"));
+                    row.put("status", rs.getString("status"));
+                    row.put("plan_name", rs.getString("plan_name"));
+                    row.put("ownerId", rs.getLong("owner_id"));
+                    return row;
+                }, paymentId, tenantGymId);
+        if (rows.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Pago inexistente");
+        }
+        Map<String, Object> payment = rows.get(0);
+        if ("SOCIO".equals(TenantContext.role())
+                && ((Number) payment.get("userId")).longValue() != actor) {
+            throw new TenantContext.ForbiddenException("Un socio solo puede pagar sus propios cobros");
+        }
+        long ownerId = ((Number) payment.get("ownerId")).longValue();
+        return createPreference(ownerId, paymentId, payment);
+    }
+
+    private Map<String, Object> createPreference(long ownerId, long paymentId, Map<String, Object> payment) {
         if (!"pending".equals(payment.get("status")) || !"mercadopago".equals(payment.get("method"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "El pago no está pendiente de Mercado Pago");
         }

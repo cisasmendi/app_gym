@@ -16,6 +16,10 @@ JWT HS256, access token 15 min, refresh opaco 30 días (solo se persiste su SHA-
 | `/api/v1/auth/refresh` | POST | público | Rota el refresh token. Reutilizar uno revocado revoca *todas* las sesiones del usuario. |
 | `/api/v1/auth/logout` | POST | público | Revoca el refresh recibido. |
 | `/api/v1/auth/me` | GET | Bearer | Perfil + claims `owners`/`gyms`. |
+| `/api/v1/auth/gyms` | GET | público | Sedes activas para selector de registro: `{items:[{id, name, slug}]}` |
+| `/api/v1/auth/register` | POST | público | Alta de socio `{gymId, email, password, firstName, lastName, dni, phone?, birthDate?, consentAccepted:true}`; 409 email/DNI repetido; queda `pending_photos` |
+| `/api/v1/auth/forgot-password` | POST | público | `{email}` → 200 siempre; genera token de un uso (30 min, SHA-256 en `password_reset_tokens`). Con `app.auth.expose-reset-token=true` devuelve `resetToken` (solo dev/tests) |
+| `/api/v1/auth/reset-password` | POST | público | `{token, password}`; 400 si inválido/usado/vencido; revoca sesiones del usuario |
 
 ### Clientes
 
@@ -119,7 +123,7 @@ Datos: 5.632 ejercicios, 11.264 filas i18n, 5.834 strings de UI, 922 alias.
 
 ## 6. Media (fotos y videos de la sede)
 
-Sin transcodificación. Límites: foto 5 MB, video 50 MB. Mimes: `image/jpeg|png|webp`, `video/mp4|webm|quicktime`. Archivos bajo `STORAGE_ROOT` (default `./data/media`) en `{gymId}/…`; referencia en `media_assets`.
+Sin transcodificación. Límites: foto 5 MB, video 50 MB. Mimes: `image/jpeg|png|webp`, `video/mp4|webm|quicktime`; `kind=invoice` acepta además `application/pdf` (máx 5 MB). Archivos bajo `STORAGE_ROOT` (default `./data/media`) en `{gymId}/…`, **cifrados en reposo AES-256-GCM** con prefijo `OGENC1` (clave `MEDIA_ENCRYPTION_KEY`; archivos legacy sin prefijo se sirven tal cual); referencia en `media_assets`. Cada lectura registra `media.access` en `audit_log`.
 
 | Endpoint | Método | Roles | Descripción |
 |---|---|---|---|
@@ -193,7 +197,7 @@ Con `method=mercadopago` + `status=pending` devuelve `{paymentId, pending:true}`
 | Endpoint | Método | Roles | Descripción |
 |---|---|---|---|
 | `/api/v1/gyms/{gymId}/payments?userId=&shiftId=&from=&to=&limit=` | GET | sede | `{total, approvedCents, items}`; cada item incluye `dni` (de `gym_users`), `shiftId`, `createdBy`, `managerFirst/managerLast` |
-| `/api/v1/gyms/{gymId}/payments/{id}/void` | POST | ADMIN/MANAGER | `{reason}` obligatorio |
+| `/api/v1/gyms/{gymId}/payments/{id}/void` | POST | ADMIN/MANAGER | `{reason}` obligatorio. No-ADMIN solo si el pago pertenece a un turno `open` del propio actor; fuera de turno o turno cerrado → 403 (solo ADMIN) |
 
 Anular un pago aprobado:
 - si el pago había creado la membresía → membresía pasa a `voided`;
@@ -229,7 +233,9 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 | `/api/v1/gyms/{gymId}/cash-shifts/current` | GET | ADMIN/MANAGER | `{open:false}` o turno con `cashInCents`/`expectedCents` |
 | `/api/v1/gyms/{gymId}/cash-shifts/open` | POST | ADMIN/MANAGER | `{openingCents}`; 409 si ya hay una abierta |
 | `/api/v1/gyms/{gymId}/cash-shifts/{id}/close` | POST | ADMIN/MANAGER | `{countedCents, notes}` → expected = apertura + pagos `cash` aprobados del turno; devuelve `differenceCents` |
+| `/api/v1/gyms/{gymId}/cash-shifts` | GET | ADMIN/MANAGER | Lista turnos `?status=open\|closed&limit=` (`items` con manager, montos, diferencia, notas) |
 | `/api/v1/gyms/{gymId}/cash-shifts/{id}` | GET | ADMIN/MANAGER | Detalle del turno |
+| `/api/v1/gyms/{gymId}/cash-shifts/{id}/correct` | POST | ADMIN | Corrige turno `closed` `{countedCents?, reason}`; motivo obligatorio; recalcula diferencia, agrega nota y audita `cash.correct` |
 
 ---
 
@@ -241,6 +247,7 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 | `/api/v1/gyms/{gymId}/expenses?from=&to=&limit=` | GET/POST | ADMIN/MANAGER (POST) | `{categoryId, description, amountCents>0, supplier, method, expenseDate, invoiceAssetId}` |
 | `/api/v1/gyms/{gymId}/expenses/recurring` | GET/POST | ADMIN/MANAGER (POST) | `{description, amountCents, dayOfMonth 1–28, …}` |
 | `/api/v1/gyms/{gymId}/expenses/recurring/generate` | POST | ADMIN/MANAGER | Genera el gasto del mes en curso una sola vez por recurrente |
+| `/api/v1/gyms/{gymId}/expenses/recurring/pending` | GET | ADMIN/MANAGER | Recurrentes activos aún no cargados este mes: `{month, dayOfMonth, items}` (aviso HU-25) |
 
 ---
 
@@ -252,6 +259,8 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 | `GET /api/v1/gyms/{gymId}/reports/expenses?from=&to=` | Total + desglose por categoría |
 | `GET /api/v1/gyms/{gymId}/reports/dashboard` | Socios, membresías activas/por vencer/vencidas, adentro ahora, ingresos día/mes, gastos mes, caja abierta, últimos 10 pagos; extras `newThisMonth`, `todayVisitsCount`, `yesterdayVisits`, `byPlan`, `last7`, `peakHour` |
 | `GET /api/v1/gyms/{gymId}/reports/attendance?from=&to=` | Visitas totales, adentro ahora, desglose por día y por método |
+| `GET /api/v1/gyms/{gymId}/reports/export?report=income\|expenses\|attendance&format=csv\|pdf&from=&to=` | ADMIN/MANAGER. Descarga CSV (`text/csv`) o PDF (`application/pdf`) con `Content-Disposition: attachment`, respetando el rango |
+| `GET /api/v1/gyms/{gymId}/audit?action=&entity=&limit=` | ADMIN. Lectura de `audit_log` de la sede (`id, userId, userName, action, entity, entityId, detail, at`) |
 
 `from`/`to` aceptan `YYYY-MM-DD` o ISO completo; default = mes en curso.
 
@@ -385,7 +394,8 @@ OAuth y tokens (`MercadoPagoService`):
 |---|---|---|
 | `DATABASE_PATH` | `./data/app.db` | SQLite; `PRAGMA foreign_keys=ON` |
 | `JWT_SECRET` | secreto de dev | **cambiar en producción** (≥32 bytes) |
-| `STORAGE_ROOT` | `./data/media` | archivos de media |
+| `STORAGE_ROOT` | `./data/media` | archivos de media (cifrados AES-GCM) |
+| `MEDIA_ENCRYPTION_KEY` (`app.media.encryption-key`) | clave de dev | clave para cifrar media en reposo; rotarla invalida archivos cifrados previos |
 | `MP_ENC_KEY` | clave de dev | cifra tokens MP; rotarla invalida los guardados |
 | `MP_CLIENT_ID` / `MP_CLIENT_SECRET` | vacío | credenciales de la app MP para OAuth |
 | `MP_REDIRECT_URI` | `http://localhost:5173/owner/mp/callback` | redirect URI del OAuth |
@@ -447,9 +457,11 @@ node scripts/export-catalog.mjs [ruta/app.db]
 
 1. ~~Webhook MP sin firma / OAuth `code → token`~~: resuelto (2026-12-18). Firma `x-signature`, OAuth con `state` firmado y refresh automático del access token; ver `MercadoPagoSaasTest`.
 2. ~~Facturación SaaS sin job ni webhook~~: resuelto (`SaasBillingService` + `/webhooks/saas`). Falta cobro automático real contra MP (preapproval/subscriptions) y conciliación de estados.
-3. Acceso facial: se registra el método, sin matching biométrico.
+3. Acceso facial: **fuera de alcance v1.0**; solo se registra el método del intento, sin matching biométrico. El ingreso es manual.
 4. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
-5. Reportes: falta serie temporal, export CSV y cierre contable mensual.
+5. Reportes: exportables CSV/PDF implementados (`/reports/export`); falta XLSX, serie temporal dedicada y cierre contable mensual.
 6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
-7. `audit_log`: se escribe pero no hay endpoint de lectura.
-8. `backend/src/test/`: `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5) y `F3SocioApiTest` (8) — 23/23 verdes. CI incluye backend (tests + package), backoffice (build) y app_movile (build).
+7. ~~`audit_log`: sin endpoint de lectura~~: resuelto (`GET /gyms/{gymId}/audit`, solo ADMIN).
+8. `backend/src/test/`: `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5), `F3SocioApiTest` (8) y `F8FeaturesApiTest` (7) — 30/30 verdes. CI incluye backend (tests + package), backoffice (build) y app_movile (build).
+9. Faltantes de HU tras F8 (detalle en `docs/implementacion.md` §15): cerradas HU-01/15/24/26/28 y agregados recuperación de contraseña, corrección de caja, exportables, cifrado de media y log de accesos. Quedan: SMTP/emails transaccionales (HU-04/09/12/13/18/25), preapproval Mercado Pago (HU-10), 2FA (HU-29), invitación de managers (HU-18), aviso automático al admin por diferencia de caja (HU-14), XLSX y filtro arbitrario del dashboard (HU-20/23). HU-05 (reconocimiento facial) está fuera de alcance v1.0.
+10. ~~Brechas front↔API de F5/F6/F3~~: resueltas en F8 (`/admin/trainers`, OAuth MP en `/owner` + callback, checkout MP en `/socio/pagos`, upload de factura en `/admin/gastos`, `/admin/caja`).

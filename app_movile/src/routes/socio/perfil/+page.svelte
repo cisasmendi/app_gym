@@ -1,6 +1,7 @@
 <script>
   import { onMount } from 'svelte'
-  import { auth, updateLocalUser } from '../../../lib/stores/auth.js'
+  import { goto } from '$app/navigation'
+  import { auth, updateLocalUser, logout } from '../../../lib/stores/auth.js'
   import { apiGet, apiFetch, apiPatch, apiPut, apiPost, apiDelete, getMediaBlobUrl } from '../../../lib/api/client.js'
   import { pickImage, pickImages } from '../../../lib/native/camera.js'
   import { dateOnly, initials, fullName, USER_STATUS } from '../../../lib/gym.js'
@@ -30,6 +31,8 @@
   let uploading = $state(false)
   let withdrawing = $state(false)
   let deletingId = $state(null)
+  let deletingAccount = $state(false)
+  let consentChecked = $state(false)
 
   const status = $derived(USER_STATUS[profile?.status] || USER_STATUS.active)
   const faceItems = $derived((photos?.items || []).filter(item => item.kind === 'face'))
@@ -46,6 +49,7 @@
     allergies = data?.allergies || ''
     medicalNotes = data?.medicalNotes || ''
     medicalUpdatedAt = data?.medicalUpdatedAt || null
+    consentChecked = Boolean(data?.consentAt)
   }
 
   async function loadPhotos (gymId) {
@@ -142,6 +146,10 @@
     if (!gymId || uploading) return
     error = ''
     notice = ''
+    if (kind === 'face' && !consentChecked) {
+      error = 'Aceptá el consentimiento de datos biométricos antes de cargar fotos faciales.'
+      return
+    }
     try {
       let files = []
       if (kind === 'face') {
@@ -212,6 +220,24 @@
     }
   }
 
+  async function deleteAccount () {
+    const gymId = $auth.activeGymId
+    if (!gymId || deletingAccount) return
+    if (!confirm('¿Eliminar tu cuenta y todos tus datos? Se borrarán tus fotos y datos personales; los registros contables quedan anonimizados. Esta acción no se puede deshacer.')) return
+    deletingAccount = true
+    error = ''
+    notice = ''
+    try {
+      await apiDelete(`/gyms/${gymId}/me`)
+      await logout()
+      await goto('/login', { replaceState: true })
+    } catch (err) {
+      error = err?.message || 'No se pudo eliminar la cuenta.'
+    } finally {
+      deletingAccount = false
+    }
+  }
+
   onMount(() => {
     load()
   })
@@ -266,11 +292,26 @@
     </section>
 
     <section class="card">
-      <h2>Reconocimiento facial</h2>
+      <h2>Fotos faciales y consentimiento</h2>
       <p class="sub" style="margin-top:6px">
-        Cargá entre 3 y 5 fotos de tu rostro, de frente y con buena luz. Las fotos se guardan en el backend
-        de la sede y solo las ven el socio y el personal autorizado.
+        Cargá entre 3 y 5 fotos de tu rostro, de frente y con buena luz. En esta versión el ingreso
+        al gimnasio es manual (sin reconocimiento biométrico automático).
       </p>
+      <div class="alert" style="margin-top:12px">
+        <strong>Consentimiento (versión {profile.consentVersion || 'v1'}):</strong>
+        al aceptar, guardamos tus fotos faciales (hasta 5), cifradas en el servidor de la sede y
+        asociadas a tu cuenta y DNI, para identificación del socio y control de acceso cuando el
+        gimnasio lo habilite. Se conservan mientras tu cuenta esté activa o hasta que retires el
+        consentimiento. Podés retirarlo cuando quieras y se borran todas tus fotos faciales.
+      </div>
+      {#if !profile.consentAt}
+        <label class="row" style="gap:8px; align-items:flex-start; margin-top:12px">
+          <input type="checkbox" bind:checked={consentChecked} />
+          <span class="small">Acepto el tratamiento de mis datos biométricos (versión {profile.consentVersion || 'v1'}).</span>
+        </label>
+      {:else}
+        <p class="note" style="margin-top:8px">Consentimiento vigente desde {dateOnly(profile.consentAt)} · versión {profile.consentVersion || 'v1'}.</p>
+      {/if}
 
       {#if facePhotos.length}
         <div class="photo-grid" style="margin-top:12px">
@@ -294,9 +335,9 @@
 
       {#if canAddFace}
         <div class="actions" style="margin-top:14px">
-          <button class="btn primary sm" type="button" disabled={uploading}
+          <button class="btn primary sm" type="button" disabled={uploading || !consentChecked}
                   onclick={() => uploadPhoto('face', 'camera')}>Tomar foto facial</button>
-          <button class="btn sm" type="button" disabled={uploading}
+          <button class="btn sm" type="button" disabled={uploading || !consentChecked}
                   onclick={() => uploadPhoto('face', 'photos')}>Elegir fotos faciales</button>
         </div>
       {:else}
@@ -393,6 +434,18 @@
       <p class="note" style="margin-top:10px">
         Dato sensible: no se muestra en los listados del personal. Solo lo ve el socio desde la app.
       </p>
+    </section>
+
+    <section class="card">
+      <h2>Eliminar cuenta</h2>
+      <p class="sub" style="margin-top:6px">
+        Borra tus fotos faciales y de perfil, anonimiza tus datos personales y cierra tu sesión.
+        Los registros contables y asistencias se conservan anonimizados.
+      </p>
+      <button class="btn danger sm" type="button" style="margin-top:12px"
+              disabled={deletingAccount} onclick={deleteAccount}>
+        {deletingAccount ? 'Eliminando…' : 'Eliminar mi cuenta y datos'}
+      </button>
     </section>
 
     <p class="note">

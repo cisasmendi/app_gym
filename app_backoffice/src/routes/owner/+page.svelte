@@ -75,7 +75,11 @@
           </form>
         </div>
       {:else}
-        <form method="POST" action="?/connectMp" class="stack" style="margin-top:12px">
+        <form method="POST" action="?/oauthMp" style="margin-top:12px">
+          <button class="btn primary" type="submit">Conectar con Mercado Pago (OAuth)</button>
+        </form>
+        <p class="note" style="margin-top:8px">O si preferís cargar las credenciales manualmente:</p>
+        <form method="POST" action="?/connectMp" class="stack" style="margin-top:8px">
           <div class="field"><label for="access_token">Access Token</label><input id="access_token" class="input" name="access_token" required /></div>
           <div class="field"><label for="refresh_token">Refresh Token</label><input id="refresh_token" class="input" name="refresh_token" /></div>
           <div class="field"><label for="mp_user_id">Usuario MP</label><input id="mp_user_id" class="input" name="mp_user_id" /></div>

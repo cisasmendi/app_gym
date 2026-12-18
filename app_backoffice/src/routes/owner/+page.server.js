@@ -1,8 +1,8 @@
-import { fail } from '@sveltejs/kit'
+import { fail, redirect } from '@sveltejs/kit'
 import { requireOwner } from '#lib/server/auth.js'
 import {
   ownerGyms, ownerSummary, mpStatus, saasPlans, saasSubscription, saasPayments,
-  createGym, connectMp, disconnectMp, saasSubscribe,
+  createGym, connectMp, disconnectMp, saasSubscribe, mpConnectUrl,
 } from '#lib/server/gym.js'
 
 const ownerIdOf = event => (Array.isArray(event.locals.owners) ? event.locals.owners[0] : null)
@@ -48,6 +48,13 @@ export const actions = {
     })
     if (result.error) return fail(400, { error: result.error })
     return { message: 'Mercado Pago conectado.' }
+  },
+
+  oauthMp: async event => {
+    requireOwner(event)
+    const result = await mpConnectUrl(ownerIdOf(event))
+    if (result.error) return fail(400, { error: result.error })
+    throw redirect(303, result.url)
   },
 
   disconnectMp: async event => {

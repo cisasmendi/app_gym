@@ -9,7 +9,10 @@ const EMPTY = Object.freeze({
   owners: [],
   gyms: [],
   activeGymId: null,
+  lastActivityAt: null,
 })
+
+const INACTIVITY_MS = 30 * 60 * 1000
 
 function read () {
   if (typeof localStorage === 'undefined') return { ...EMPTY }
@@ -25,6 +28,7 @@ function read () {
       owners: Array.isArray(parsed.owners) ? parsed.owners : [],
       gyms: Array.isArray(parsed.gyms) ? parsed.gyms : [],
       activeGymId: parsed.activeGymId ?? null,
+      lastActivityAt: Number(parsed.lastActivityAt) || null,
     }
   } catch {
     return { ...EMPTY }
@@ -54,7 +58,7 @@ function notify () {
 export const getSession = () => current
 
 export function setSession (patch) {
-  current = { ...current, ...patch }
+  current = { ...current, ...patch, lastActivityAt: patch.lastActivityAt ?? Date.now() }
   if (!current.gyms?.some(g => g.gymId === current.activeGymId)) {
     current.activeGymId = current.gyms?.[0]?.gymId ?? null
   }
@@ -68,10 +72,25 @@ export function updateTokens ({ accessToken, refreshToken }) {
     ...current,
     accessToken: accessToken ?? current.accessToken,
     refreshToken: refreshToken ?? current.refreshToken,
+    lastActivityAt: Date.now(),
   }
   persist()
   notify()
   return current
+}
+
+/** HU-29: registra actividad del usuario para expirar sesión por inactividad. */
+export function touchSession () {
+  if (!current.accessToken && !current.refreshToken) return
+  current = { ...current, lastActivityAt: Date.now() }
+  persist()
+}
+
+/** HU-29: expira la sesión móvil tras 30 minutos sin actividad. */
+export function isSessionIdle (maxIdleMs = INACTIVITY_MS) {
+  if (!current.accessToken && !current.refreshToken) return false
+  if (!current.lastActivityAt) return false
+  return Date.now() - current.lastActivityAt > maxIdleMs
 }
 
 export function clearSession () {

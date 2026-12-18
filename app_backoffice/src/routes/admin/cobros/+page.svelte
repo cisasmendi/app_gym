@@ -14,6 +14,10 @@
       <h1>Cobros e ingresos</h1>
       <div class="sub">Informe por período, medio de pago y manager.</div>
     </div>
+    <div class="hdr-actions">
+      <a class="btn sm" href={`/api/reports/export?report=income&format=csv&from=${data.from}&to=${data.to}`}>Exportar CSV</a>
+      <a class="btn sm" href={`/api/reports/export?report=income&format=pdf&from=${data.from}&to=${data.to}`}>Exportar PDF</a>
+    </div>
   </header>
 
   {#if form?.message}<div class="alert ok">{form.message}</div>{/if}

@@ -2,18 +2,25 @@ package com.opengym.media;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+import com.opengym.tenancy.TenantContext;
+
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.io.FileSystemResource;
-import org.springframework.core.io.Resource;
 import org.springframework.http.HttpRange;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -26,8 +33,10 @@ import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Media por sede: se guarda en disco bajo el root configurado y se referencia por
- * media_assets. Sin transcodificacion: se valida mime y tamano, y se sirve con Range.
+ * Media por sede: se guarda cifrado AES-GCM en disco bajo el root configurado y se
+ * referencia por media_assets. Sin transcodificacion: se valida mime y tamano, y se
+ * sirve con Range sobre el contenido descifrado. Los archivos legacy sin magic se
+ * sirven tal cual.
  */
 @Service
 public class MediaService {
@@ -36,16 +45,22 @@ public class MediaService {
     }
 
     private static final SecureRandom RANDOM = new SecureRandom();
+    private static final byte[] MAGIC = "OGENC1".getBytes(StandardCharsets.US_ASCII);
+    private static final int IV_LENGTH = 12;
+    private static final int TAG_BITS = 128;
 
     private static final Map<String, String> EXTENSIONS = Map.of(
             "image/jpeg", ".jpg",
             "image/png", ".png",
             "image/webp", ".webp",
+            "application/pdf", ".pdf",
             "video/mp4", ".mp4",
             "video/webm", ".webm",
             "video/quicktime", ".mov");
 
     private static final Set<String> KINDS = Set.of("photo", "video", "thumb", "face", "profile", "invoice");
+    private static final Set<String> INVOICE_TYPES = Set.of(
+            "application/pdf", "image/jpeg", "image/png", "image/webp");
 
     private final JdbcTemplate jdbc;
     private final Path root;
@@ -53,19 +68,28 @@ public class MediaService {
     private final long videoMaxBytes;
     private final Set<String> photoTypes;
     private final Set<String> videoTypes;
+    private final SecretKeySpec encryptionKey;
 
     public MediaService(JdbcTemplate jdbc,
             @Value("${app.storage.root}") String root,
             @Value("${app.media.photo-max-bytes}") long photoMaxBytes,
             @Value("${app.media.video-max-bytes}") long videoMaxBytes,
             @Value("${app.media.photo-types}") List<String> photoTypes,
-            @Value("${app.media.video-types}") List<String> videoTypes) {
+            @Value("${app.media.video-types}") List<String> videoTypes,
+            @Value("${app.media.encryption-key:dev-only-media-encryption-key-change-me}") String encryptionKey) {
         this.jdbc = jdbc;
         this.root = Path.of(root).toAbsolutePath().normalize();
         this.photoMaxBytes = photoMaxBytes;
         this.videoMaxBytes = videoMaxBytes;
         this.photoTypes = Set.copyOf(photoTypes);
         this.videoTypes = Set.copyOf(videoTypes);
+        try {
+            byte[] keyBytes = MessageDigest.getInstance("SHA-256")
+                    .digest(encryptionKey.getBytes(StandardCharsets.UTF_8));
+            this.encryptionKey = new SecretKeySpec(keyBytes, "AES");
+        } catch (Exception e) {
+            throw new IllegalStateException("No se pudo inicializar la clave de media", e);
+        }
     }
 
     public MediaInfo store(long gymId, MultipartFile file, String kind, Long userId) {
@@ -81,7 +105,10 @@ public class MediaService {
             throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Mime no soportado: " + mime);
         }
         boolean video = "video".equals(kind);
-        if (video ? !videoTypes.contains(mime) : !photoTypes.contains(mime)) {
+        boolean invoice = "invoice".equals(kind);
+        if (video ? !videoTypes.contains(mime)
+                : invoice ? !INVOICE_TYPES.contains(mime)
+                        : !photoTypes.contains(mime)) {
             throw new ResponseStatusException(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Mime no permitido para " + kind);
         }
         long max = video ? videoMaxBytes : photoMaxBytes;
@@ -95,11 +122,16 @@ public class MediaService {
         if (!target.startsWith(root)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ruta de almacenamiento inválida");
         }
+        byte[] plain;
+        try (InputStream in = file.getInputStream()) {
+            plain = in.readAllBytes();
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo leer el archivo", e);
+        }
         try {
             Files.createDirectories(target.getParent());
-            try (InputStream in = file.getInputStream()) {
-                Files.copy(in, target, StandardCopyOption.REPLACE_EXISTING);
-            }
+            Files.write(target, encrypt(plain), java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.TRUNCATE_EXISTING);
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo guardar el archivo", e);
         }
@@ -149,20 +181,21 @@ public class MediaService {
         if (!path.startsWith(root) || !Files.exists(path)) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Archivo no encontrado en disco");
         }
-        Resource resource = new FileSystemResource(path);
-        long length;
+        byte[] plain;
         try {
-            length = resource.contentLength();
+            plain = decrypt(Files.readAllBytes(path));
         } catch (IOException e) {
             throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo leer el archivo", e);
         }
+        long length = plain.length;
+        auditAccess(gymId, id, info.kind());
 
         if (rangeHeader == null || rangeHeader.isBlank()) {
             return ResponseEntity.ok()
                     .contentType(MediaType.parseMediaType(info.mime()))
                     .contentLength(length)
                     .header("Accept-Ranges", "bytes")
-                    .body(resource);
+                    .body(plain);
         }
 
         List<HttpRange> ranges;
@@ -181,18 +214,61 @@ public class MediaService {
         if (end - start + 1 > maxChunk) {
             end = start + maxChunk - 1;
         }
-        byte[] chunk;
-        try (InputStream in = Files.newInputStream(path)) {
-            in.skipNBytes(start);
-            chunk = in.readNBytes((int) (end - start + 1));
-        } catch (IOException e) {
-            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo leer el archivo", e);
-        }
+        byte[] chunk = Arrays.copyOfRange(plain, (int) start, (int) end + 1);
         return ResponseEntity.status(HttpStatus.PARTIAL_CONTENT)
                 .contentType(MediaType.parseMediaType(info.mime()))
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Range", "bytes " + start + "-" + (start + chunk.length - 1) + "/" + length)
                 .body(chunk);
+    }
+
+    private byte[] encrypt(byte[] plain) {
+        try {
+            byte[] iv = new byte[IV_LENGTH];
+            RANDOM.nextBytes(iv);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, encryptionKey, new GCMParameterSpec(TAG_BITS, iv));
+            byte[] ciphertext = cipher.doFinal(plain);
+            byte[] out = new byte[MAGIC.length + IV_LENGTH + ciphertext.length];
+            System.arraycopy(MAGIC, 0, out, 0, MAGIC.length);
+            System.arraycopy(iv, 0, out, MAGIC.length, IV_LENGTH);
+            System.arraycopy(ciphertext, 0, out, MAGIC.length + IV_LENGTH, ciphertext.length);
+            return out;
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo cifrar el archivo", e);
+        }
+    }
+
+    private byte[] decrypt(byte[] stored) {
+        if (stored.length < MAGIC.length + IV_LENGTH
+                || !Arrays.equals(Arrays.copyOf(stored, MAGIC.length), MAGIC)) {
+            return stored;
+        }
+        try {
+            byte[] iv = Arrays.copyOfRange(stored, MAGIC.length, MAGIC.length + IV_LENGTH);
+            byte[] ciphertext = Arrays.copyOfRange(stored, MAGIC.length + IV_LENGTH, stored.length);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, encryptionKey, new GCMParameterSpec(TAG_BITS, iv));
+            return cipher.doFinal(ciphertext);
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "No se pudo descifrar el archivo", e);
+        }
+    }
+
+    private void auditAccess(long gymId, long mediaId, String kind) {
+        if (!Set.of("face", "profile", "invoice").contains(kind)) {
+            return;
+        }
+        Long userId = null;
+        try {
+            userId = TenantContext.requireUserId();
+        } catch (IllegalStateException ignored) {
+            // acceso interno sin tenant
+        }
+        jdbc.update("""
+                insert into audit_log (gym_id, user_id, action, entity, entity_id, detail, at)
+                values (?, ?, 'media.access', 'media', ?, ?, ?)""",
+                gymId, userId, String.valueOf(mediaId), kind, Instant.now().toString());
     }
 
     public void delete(long gymId, long id) {

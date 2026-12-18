@@ -197,11 +197,23 @@ public class BillingController {
     @PostMapping("/memberships")
     @Transactional
     public Map<String, Object> applyPlan(@RequestBody ApplyPlanRequest request) {
-        TenantContext.requireRole("ADMIN", "MANAGER");
         long gymId = TenantContext.requireGymId();
+        String role = TenantContext.role();
         Long actor = TenantContext.requireUserId();
-        if (request.userId() == null || request.planId() == null) {
+        if (request == null || request.userId() == null || request.planId() == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "userId y planId son obligatorios");
+        }
+        if ("SOCIO".equals(role)) {
+            // HU-09: el socio solo puede iniciar su propio pago pendiente por Mercado Pago.
+            if (!actor.equals(request.userId())) {
+                throw new TenantContext.ForbiddenException("Un socio solo puede pagar sus propios cobros");
+            }
+            if (!"mercadopago".equals(request.method()) || !"pending".equals(request.status())) {
+                throw new TenantContext.ForbiddenException(
+                        "Un socio solo puede iniciar pagos pendientes con Mercado Pago");
+            }
+        } else {
+            TenantContext.requireRole("ADMIN", "MANAGER");
         }
         Map<String, Object> plan = planById(gymId, request.planId());
         if (!Boolean.TRUE.equals(plan.get("active"))) {
@@ -404,7 +416,7 @@ public class BillingController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El motivo de anulación es obligatorio");
         }
         List<Map<String, Object>> rows = jdbc.query(
-                "select id, status, membership_id, membership_prev_ends, membership_was_created"
+                "select id, status, membership_id, membership_prev_ends, membership_was_created, shift_id"
                         + " from payments where gym_id = ? and id = ?",
                 (rs, i) -> {
                     Map<String, Object> row = new LinkedHashMap<>();
@@ -412,6 +424,7 @@ public class BillingController {
                     row.put("membershipId", rs.getObject("membership_id"));
                     row.put("prevEnds", rs.getString("membership_prev_ends"));
                     row.put("wasCreated", rs.getInt("membership_was_created") == 1);
+                    row.put("shiftId", rs.getObject("shift_id"));
                     return row;
                 }, gymId, id);
         if (rows.isEmpty()) {
@@ -420,6 +433,22 @@ public class BillingController {
         Map<String, Object> payment = rows.get(0);
         if (!"approved".equals(payment.get("status"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Solo se pueden anular pagos aprobados");
+        }
+        // HU-15: el manager solo anula dentro de su propio turno abierto; despues, solo ADMIN.
+        if (!"ADMIN".equals(TenantContext.role())) {
+            Object shiftId = payment.get("shiftId");
+            boolean allowed = false;
+            if (shiftId instanceof Number number) {
+                Integer count = jdbc.queryForObject("""
+                        select count(*) from cash_shifts
+                        where gym_id = ? and id = ? and status = 'open' and manager_id = ?""",
+                        Integer.class, gymId, number.longValue(), actor);
+                allowed = count != null && count > 0;
+            }
+            if (!allowed) {
+                throw new TenantContext.ForbiddenException(
+                        "Solo el administrador puede anular pagos de un turno cerrado o de otro manager");
+            }
         }
         jdbc.update("update payments set status = 'voided', voided_at = ?, voided_by = ?, void_reason = ?,"
                 + " version = version + 1 where gym_id = ? and id = ?", Dates.now(), actor, reason, gymId, id);

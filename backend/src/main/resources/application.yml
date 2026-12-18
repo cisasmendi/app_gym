@@ -46,6 +46,8 @@ app:
   security:
     max-failed-attempts: 5
     lock-duration: 15m
+  auth:
+    expose-reset-token: ${AUTH_EXPOSE_RESET_TOKEN:false}
   storage:
     root: ${STORAGE_ROOT:./data/media}
   mp:
@@ -68,6 +70,7 @@ app:
     video-max-bytes: 52428800
     photo-types: image/jpeg,image/png,image/webp
     video-types: video/mp4,video/webm,video/quicktime
+    encryption-key: ${MEDIA_ENCRYPTION_KEY:dev-only-media-encryption-key-change-me}
   catalog:
     seed-on-start: true
 

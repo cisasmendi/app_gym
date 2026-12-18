@@ -552,11 +552,12 @@ Commits de la iteración: `7fccd55` (F6: OAuth MP, firma de webhook y facturaci�
 
 ### 16.7 Próximos pasos (en orden)
 
-1. **Calidad**: ✅ hecho. `TenantIsolationTest` (10) + `MercadoPagoSaasTest` (5) + `F3SocioApiTest` (8); CI con backend, backoffice y app_movile.
+1. **Calidad**: ✅ hecho. `TenantIsolationTest` (10) + `MercadoPagoSaasTest` (5) + `F3SocioApiTest` (8) + `F8FeaturesApiTest` (7); CI con backend, backoffice y app_movile.
 2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; capa SQLite y rutas legacy eliminadas; selector de sede + `/owner` + `/admin/inventario`.
-3. **F6**: ✅ backend (2026-12-18): firma de webhook MP + OAuth `code→token` + refresh + job SaaS + `/webhooks/saas`. Pendiente: preapproval real y UI OAuth en `/owner`.
+3. **F6**: ✅ backend (2026-12-18): firma de webhook MP + OAuth `code→token` + refresh + job SaaS + `/webhooks/saas`; UI OAuth en `/owner` + `/owner/mp-callback` integrada en F8. Pendiente: preapproval real.
 4. **F3**: ✅ cerrado (2026-12-18). `app_movile` SPA + Capacitor, cliente API, caché de catálogo, portal del socio, trainer, cámara/push/deep links.
-5. **F5 UI backoffice**: `/admin/trainers` con gestión de trainers y asignaciones (la UI móvil de trainer/rutinas y `/socio/rutina` ya están hechas).
+5. **F5 UI backoffice**: ✅ `/admin/trainers` con alta de trainers y asignaciones activar/desactivar.
 6. **F4 picker móvil**: ✅ integrado en explorador y editor de rutinas.
-7. **Quick wins backend**: exponer `audit_log`; CSRF double-submit si el backoffice usa cookies para todo; botón OAuth MP en `/owner`.
+7. **Quick wins backend**: ✅ `audit_log` legible (`/gyms/{gymId}/audit`); OAuth MP en `/owner`. Pendiente CSRF double-submit si el backoffice usa cookies para todo.
 8. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.
+9. **Auditoría de cumplimiento (2026-12-18)**: ver `docs/implementacion.md` §15 y `docs/api-backend.md` §20. Iteración F8 cerró HU-01/15/24/26/28 y buena parte de HU-04/09/14/23/25/27/29 (móvil + backoffice), con `F8FeaturesApiTest` (7). Siguen pendientes HU-10 (preapproval), 2FA, emails transaccionales, comprobantes PDF, XLSX, backup y notificación automática. HU-05 (reconocimiento facial biométrico) queda **fuera de alcance v1.0**.

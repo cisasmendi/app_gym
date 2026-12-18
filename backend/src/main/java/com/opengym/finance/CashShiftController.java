@@ -15,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -33,6 +34,39 @@ public class CashShiftController {
 
     public CashShiftController(JdbcTemplate jdbc) {
         this.jdbc = jdbc;
+    }
+
+    /** HU-14: lista turnos (cerrados incluidos) para que el admin corrija con motivo. */
+    @GetMapping
+    public Map<String, Object> list(@RequestParam(name = "status", required = false) String status,
+            @RequestParam(name = "limit", defaultValue = "50") int limit) {
+        TenantContext.requireRole("ADMIN", "MANAGER");
+        long gymId = TenantContext.requireGymId();
+        String filter = "open".equals(status) || "closed".equals(status) ? status : null;
+        int safeLimit = Math.min(Math.max(limit, 1), 200);
+        List<Map<String, Object>> items = jdbc.query("""
+                select s.id, s.manager_id, u.first_name, u.last_name, s.opened_at, s.closed_at,
+                       s.opening_cents, s.counted_cents, s.expected_cents, s.difference_cents,
+                       s.status, s.notes
+                from cash_shifts s join users u on u.id = s.manager_id
+                where s.gym_id = ?""" + (filter == null ? "" : " and s.status = ?")
+                + " order by s.opened_at desc limit ?",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("managerId", rs.getLong("manager_id"));
+                    row.put("managerName", (rs.getString("first_name") + " " + rs.getString("last_name")).trim());
+                    row.put("openedAt", rs.getString("opened_at"));
+                    row.put("closedAt", rs.getString("closed_at"));
+                    row.put("openingCents", rs.getLong("opening_cents"));
+                    row.put("countedCents", rs.getObject("counted_cents"));
+                    row.put("expectedCents", rs.getObject("expected_cents"));
+                    row.put("differenceCents", rs.getObject("difference_cents"));
+                    row.put("status", rs.getString("status"));
+                    row.put("notes", rs.getString("notes"));
+                    return row;
+                }, filter == null ? new Object[] { gymId, safeLimit } : new Object[] { gymId, filter, safeLimit });
+        return Map.of("items", items);
     }
 
     @GetMapping("/current")
@@ -114,6 +148,66 @@ public class CashShiftController {
         result.put("expectedCents", expected);
         result.put("countedCents", request.countedCents());
         result.put("differenceCents", difference);
+        return result;
+    }
+
+    /** HU-14: un turno cerrado es inmutable; solo ADMIN puede corregirlo con motivo obligatorio. */
+    @PostMapping("/{id}/correct")
+    @Transactional
+    public Map<String, Object> correct(@PathVariable("id") long id, @RequestBody Map<String, Object> request) {
+        TenantContext.requireRole("ADMIN");
+        long gymId = TenantContext.requireGymId();
+        String reason = request == null || request.get("reason") == null
+                ? "" : String.valueOf(request.get("reason")).trim();
+        if (reason.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "El motivo de la correccion es obligatorio");
+        }
+        List<Map<String, Object>> rows = jdbc.query("""
+                select id, manager_id, opened_at, closed_at, opening_cents, counted_cents, expected_cents,
+                       difference_cents, status, notes
+                from cash_shifts where gym_id = ? and id = ?""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("managerId", rs.getLong("manager_id"));
+                    row.put("openedAt", rs.getString("opened_at"));
+                    row.put("closedAt", rs.getString("closed_at"));
+                    row.put("openingCents", rs.getLong("opening_cents"));
+                    row.put("countedCents", rs.getObject("counted_cents"));
+                    row.put("expectedCents", rs.getObject("expected_cents"));
+                    row.put("differenceCents", rs.getObject("difference_cents"));
+                    row.put("status", rs.getString("status"));
+                    row.put("notes", rs.getString("notes"));
+                    return row;
+                }, gymId, id);
+        if (rows.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Caja inexistente");
+        }
+        Map<String, Object> shift = rows.get(0);
+        if (!"closed".equals(shift.get("status"))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Solo se corrigen turnos cerrados");
+        }
+        Long expected = shift.get("expectedCents") instanceof Number n ? n.longValue() : 0L;
+        Long counted = shift.get("countedCents") instanceof Number n ? n.longValue() : null;
+        if (request.get("countedCents") instanceof Number number) {
+            counted = number.longValue();
+            if (counted < 0) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Monto contado invalido");
+            }
+        }
+        Long difference = counted == null ? null : counted - expected;
+        String notes = (shift.get("notes") == null ? "" : shift.get("notes") + " | ")
+                + "Correccion admin: " + reason;
+        jdbc.update("""
+                update cash_shifts set counted_cents = ?, difference_cents = ?, notes = ?, version = version + 1
+                where gym_id = ? and id = ?""", counted, difference, notes, gymId, id);
+        jdbc.update("""
+                insert into audit_log (gym_id, user_id, action, entity, entity_id, detail, at)
+                values (?, ?, ?, ?, ?, ?, ?)""",
+                gymId, TenantContext.requireUserId(), "cash.correct", "cash_shift", String.valueOf(id),
+                reason, Dates.now());
+        Map<String, Object> result = new LinkedHashMap<>(detail(id));
+        result.put("corrected", true);
         return result;
     }
 

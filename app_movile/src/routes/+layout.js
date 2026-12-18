@@ -1,5 +1,7 @@
 import { redirect } from '@sveltejs/kit'
-import { getSession, activeRole, activeGym, homeForSession } from '../lib/api/session.js'
+import {
+  getSession, activeRole, activeGym, homeForSession, clearSession, isSessionIdle,
+} from '../lib/api/session.js'
 
 export const ssr = false
 export const csr = true
@@ -7,6 +9,9 @@ export const prerender = false
 
 // Guards del lado del cliente: sesión y rol por prefijo de ruta.
 export function load ({ url }) {
+  if (isSessionIdle()) {
+    clearSession()
+  }
   const session = getSession()
   const authed = !!(session.accessToken && session.user)
   const path = url.pathname

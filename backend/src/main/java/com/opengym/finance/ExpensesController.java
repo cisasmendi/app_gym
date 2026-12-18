@@ -146,6 +146,14 @@ public class ExpensesController {
         if (request.categoryId() != null) {
             requireCategory(gymId, request.categoryId());
         }
+        if (request.invoiceAssetId() != null) {
+            Integer ownsInvoice = jdbc.queryForObject(
+                    "select count(*) from media_assets where gym_id = ? and id = ?",
+                    Integer.class, gymId, request.invoiceAssetId());
+            if (ownsInvoice == null || ownsInvoice == 0) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "La factura no pertenece a esta sede");
+            }
+        }
         var keys = new org.springframework.jdbc.support.GeneratedKeyHolder();
         jdbc.update(connection -> {
             var ps = connection.prepareStatement("""
@@ -226,6 +234,40 @@ public class ExpensesController {
             return ps;
         }, keys);
         return Map.of("id", keys.getKey() == null ? -1 : keys.getKey().longValue());
+    }
+
+    /** HU-25: recurrentes activos que ya vencieron este mes y no tienen gasto cargado. */
+    @GetMapping("/expenses/recurring/pending")
+    public Map<String, Object> pendingRecurring() {
+        long gymId = TenantContext.requireGymId();
+        String today = Dates.today();
+        String monthStart = today.substring(0, 8) + "01";
+        int day = Integer.parseInt(today.substring(8, 10));
+        List<Map<String, Object>> items = jdbc.query("""
+                select r.id, r.category_id, c.name as category_name, r.description, r.amount_cents,
+                       r.supplier, r.day_of_month
+                from recurring_expenses r left join expense_categories c on c.id = r.category_id
+                where r.gym_id = ? and r.active = 1 and r.day_of_month <= ?
+                  and not exists (
+                    select 1 from expenses e
+                    where e.gym_id = r.gym_id and e.recurring_id = r.id and e.expense_date >= ?)
+                order by r.day_of_month, r.description""",
+                (rs, i) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getLong("id"));
+                    row.put("categoryId", rs.getObject("category_id"));
+                    row.put("categoryName", rs.getString("category_name"));
+                    row.put("description", rs.getString("description"));
+                    row.put("amountCents", rs.getLong("amount_cents"));
+                    row.put("supplier", rs.getString("supplier"));
+                    row.put("dayOfMonth", rs.getInt("day_of_month"));
+                    return row;
+                }, gymId, day, monthStart);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("month", today.substring(0, 7));
+        body.put("dayOfMonth", day);
+        body.put("items", items);
+        return body;
     }
 
     @PostMapping("/expenses/recurring/generate")
