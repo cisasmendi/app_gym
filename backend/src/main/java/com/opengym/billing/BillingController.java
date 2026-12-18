@@ -111,6 +111,7 @@ public class BillingController {
 
     @GetMapping("/members")
     public Map<String, Object> members(@RequestParam(name = "q", required = false) String q) {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
         long gymId = TenantContext.requireGymId();
         int grace = graceDays(gymId);
         String today = Dates.today();
@@ -161,6 +162,10 @@ public class BillingController {
     @GetMapping("/members/{userId}")
     public Map<String, Object> member(@PathVariable("userId") Long userId) {
         long gymId = TenantContext.requireGymId();
+        if ("SOCIO".equals(TenantContext.role())
+                && !TenantContext.requireUserId().equals(userId)) {
+            throw new TenantContext.ForbiddenException("Un socio solo puede ver su propia membresia");
+        }
         Integer exists = jdbc.queryForObject(
                 "select count(*) from gym_users where gym_id = ? and user_id = ?", Integer.class, gymId, userId);
         if (exists == null || exists == 0) {
@@ -318,6 +323,9 @@ public class BillingController {
             @RequestParam(name = "limit", defaultValue = "100") int limit) {
 
         long gymId = TenantContext.requireGymId();
+        if ("SOCIO".equals(TenantContext.role())) {
+            userId = TenantContext.requireUserId();
+        }
         StringBuilder sql = new StringBuilder("""
                 select p.id, p.user_id, u.first_name, u.last_name, gu.dni, p.amount_cents, p.method, p.status,
                        p.provider, p.provider_ref, p.membership_id, p.plan_id, pl.name as plan_name,

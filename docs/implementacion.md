@@ -1,6 +1,6 @@
 # Implementación — openGym Gestión
 
-**Versión:** 0.5.0
+**Versión:** 0.6.0
 **Fecha:** 18/12/2026
 **Base:** `docs/detalle.md` (historias de usuario v1.0), `docs/plan-saas.md`, `docs/api-backend.md`
 
@@ -20,8 +20,7 @@ El sistema quedó dividido en dos aplicaciones desde la Fase 2:
 - **Backoffice SvelteKit** (`app_backoffice/`): BFF con SSR. No tiene base de datos
   propia: todo pasa por HTTP contra el backend. Los tokens viven en cookies `httpOnly`;
   el navegador nunca ve el JWT.
-- **App móvil** (`app_movile/`): todavía el clon heredado SvelteKit + SQLite; su
-  conversión a SPA + Capacitor es F3.
+- **App móvil** (`app_movile/`): SPA SvelteKit (`adapter-static`, `ssr=false`) + Capacitor 9 (Android/iOS). Cliente HTTP propio con refresh transparente, caché del catálogo en IndexedDB, portal del socio completo y shell de trainer/inventario/rutinas. Sin servidor ni SQLite.
 
 Roles en el backoffice:
 
@@ -41,10 +40,12 @@ El socio y el trainer no usan el backoffice (login rechazado): su interfaz es la
 | Persistencia | SQLite del backend + Flyway (`backend/data/app.db`), `ddl-auto=validate` |
 | Seguridad backend | JWT access/refresh, `TenantFilter`/`TenantContext`, revalidación de rol por request |
 | Backoffice | SvelteKit 3, Svelte 5 (runes), `@sveltejs/adapter-node` |
+| App móvil | SvelteKit 3 SPA (`@sveltejs/adapter-static`, fallback `index.html`) + Capacitor 9.2 |
 | Auth backoffice | BFF: cookies `httpOnly` `og_at`/`og_rt` + sesión firmada `sid` (HMAC) |
+| Auth móvil | `X-Client: mobile`; bearer tokens en `localStorage` (`opengym.session.v1`), refresh single-flight y logout con `X-Refresh-Token` |
 | Config de Kit | En `vite.config.js` (`sveltekit({ adapter })`); Kit 3 no usa `svelte.config.js` |
 | Alias | `#lib/*` (Kit 3 reemplazó `$lib`) |
-| SSR | Activado en el backoffice; `/explorador` es client-heavy (`ssr = false`) |
+| SSR | Activado en el backoffice; desactivado globalmente en la app móvil (`ssr = false`) y `/explorador` del backoffice es client-heavy |
 | Estilos | `src/app.css` (sistema visual heredado + utilidades de gestión) |
 | Sin TypeScript | Proyecto JavaScript, sin preprocesadores |
 
@@ -100,7 +101,33 @@ app_backoffice/
   scripts/                     tools heredados del explorador (no los usa el backoffice)
   .env / .env.example          BACKEND_URL, SESSION_SECRET
 
-app_movile/                    pendiente de F3
+app_movile/
+  package.json                   SPA + Capacitor; scripts dev/build/build:mobile/cap:sync/android/ios
+  vite.config.js                 adapter-static fallback index.html; sin SSR
+  capacitor.config.json          appId com.opengym.app, appName openGym, webDir build
+  .env / .env.example            VITE_API_URL=http://localhost:8080
+  scripts/cap-sync.mjs           sync Android siempre; iOS en macOS/Linux
+  android/, ios/                 proyectos nativos generados por Capacitor
+  src/
+    lib/api/
+      client.js                  apiFetch, refresh transparente, ApiError, blobs autenticados de media
+      session.js                 sesión persistida, tokens, sede/rol activos, home por rol
+    lib/stores/
+      auth.js                    login/refresh/logout, selección de sede, guards
+      inventory.js               inventario de la sede en memoria
+    lib/catalog/cache.js         catálogo + lang + aliases en IndexedDB por catalog_version (offline)
+    lib/catalog/index.js         bootstrap del catálogo y aplicación de idioma
+    lib/native/                  camera.js, deeplinks.js, push.js (Capacitor)
+    lib/openGym/                 hidratación/i18n del explorador adaptada a la API cacheada
+    components/                  CatalogExplorer, ExerciseRow/Detail (mapa corporal + media), BodyMap
+    routes/
+      +layout.js                 guards SSR off + redirección por rol
+      login/                     login contra la API (demo socio/trainer/admin)
+      socio/                     panel, pagos, asistencias, ejercicios, perfil (fotos + historia clínica), rutina
+      trainer/                   mis socios, inventario, rutinas (editor + picker), sesiones/progreso
+      explorador/                explorador muscular con caché offline
+  src/lib/server/, hooks.server.js y rutas legacy eliminados (sin SQLite ni endpoints propios)
+
 docs/                          api-backend.md, implementacion.md, plan-saas.md, detalle.md
 ```
 
@@ -129,7 +156,21 @@ $env:ORIGIN='http://localhost:3100'; $env:PORT='3100'
 node build
 ```
 
-Variables del backoffice:
+App móvil (requiere el backend arriba; en emulador Android usar `http://10.0.2.2:8080`):
+
+```powershell
+cd app_movile
+npm install
+npm run build                 # SPA estática en build/
+$env:VITE_API_URL='http://localhost:8080'
+npm run dev                   # SPA en :5173
+npm run build:mobile          # build + cap sync (Android en Windows; Android+iOS en macOS/Linux)
+npm run cap:sync              # sincroniza ambos proyectos nativos
+npm run android               # cap sync android && cap open android
+npm run ios                   # solo macOS/Xcode
+```
+
+Los proyectos `android/` e `ios/` ya están generados y commiteados (con permisos de cámara/push y deep link `opengym://`). En Windows el sync de iOS se omite (`scripts/cap-sync.mjs`) porque el symlink SPM de Capacitor requiere macOS/Developer Mode; correr `npm run ios` en macOS. Variables del backoffice:
 
 | Variable | Uso | Default |
 |---|---|---|
@@ -170,11 +211,13 @@ El backoffice acepta owner/admin/manager; trainer y socio usan la app móvil.
   devuelve `{lang, dict, items}` (`dict` = strings de UI parseados).
 - Inventario de sede: `/api/v1/gyms/{gymId}/exercises` (`GET/POST/PUT/DELETE`) y media:
   `/api/v1/gyms/{gymId}/media` (`POST` multipart, `GET /{id}` con `Range`, `DELETE /{id}`).
+- Autoservicio del socio: `/api/v1/gyms/{gymId}/me` (perfil, `/medical`, `/photos`, `/consent/withdraw`);
+  la app móvil consume estos endpoints y el inventario/media con blobs autenticados.
 - Contrato completo de endpoints en `docs/api-backend.md`.
 
 ---
 
-## 6. Autenticación y seguridad (backoffice)
+## 6. Autenticación y seguridad (backoffice y móvil)
 
 - Login por email o username (lo resuelve el backend).
 - Bloqueo temporal por intentos fallidos (lo resuelve el backend).
@@ -184,7 +227,14 @@ El backoffice acepta owner/admin/manager; trainer y socio usan la app móvil.
   - `requireOwner(event)` → exige `owners` no vacío en `/auth/me`; si no, redirige a `/admin`.
 - Cada grupo (`/admin`, `/manager`, `/owner`) tiene `+layout.server.js` con su guard.
 - Auditoría de acciones de negocio en el backend; el backoffice no escribe `audit_log`.
-- El navegador nunca recibe el JWT: la cookie `og_at` es `httpOnly` y el HTML no expone tokens.
+- El navegador nunca recibe el JWT en el backoffice: la cookie `og_at` es `httpOnly` y el HTML no expone tokens.
+- **App móvil**: login `POST /auth/login` con `X-Client: mobile`; access+refresh en `opengym.session.v1`
+  (`localStorage`, necesario para WebView Capacitor). `apiFetch` adjunta Bearer, ante 401 hace un único
+  `POST /auth/refresh` (single-flight) y reintenta; logout revoca con `X-Refresh-Token`. Guards de rol
+  en `src/routes/+layout.js` (`SOCIO` → `/socio`, staff → `/trainer`). Los archivos de media se piden
+  como blob autenticado y se cachean por `assetId` (`getMediaBlobUrl`); nunca se expone el token en URLs.
+- Reglas de alcance del backend para `SOCIO`: solo sus propios pagos, asistencias, rutinas, sesiones,
+  progreso, perfil, fotos e historia clínica; cualquier `userId` ajeno → 403 (ver `docs/api-backend.md` §2).
 
 ---
 
@@ -226,6 +276,25 @@ El backoffice acepta owner/admin/manager; trainer y socio usan la app móvil.
 | `/admin/inventario` | ejercicios de la sede: alta, edición, borrado y upload de foto/video |
 
 Eliminadas en F2: `/socio/*`, `/registro`, `/exercise-media/[...path]`, `/uploads/[userId]/[file]`.
+
+### Rutas de la app móvil
+
+| Ruta | Función |
+|---|---|
+| `/login` | login contra la API (demo socio/trainer/admin) |
+| `/socio` | panel: membresía, pagos y asistencias recientes, estado de fotos/consulta médica |
+| `/socio/pagos` | planes, pagos propios e historial de membresía |
+| `/socio/asistencias` | asistencias propias por rango (semana/mes/todo) |
+| `/socio/ejercicios` | explorador de ejercicios con filtros y detalle |
+| `/socio/perfil` | datos personales, foto de perfil, fotos faciales (cámara/galería) e historia clínica |
+| `/socio/rutina` (deep link `opengym://rutina`) | rutina del día, inicio de sesión, registro de series reps/kg/RPE, historial |
+| `/explorador` | explorador muscular (mapa corporal + músculo estimulado + foto/video del inventario si existe) |
+| `/trainer` | mis socios: asignaciones trainer–socio y socios de la sede |
+| `/trainer/inventario` | CRUD de ejercicios de la sede con foto/video |
+| `/trainer/rutinas` | editor de rutinas (días, ítems) con picker de inventario disponible |
+| `/trainer/sesiones` | progreso y sesiones recientes del socio seleccionado |
+
+Deep links aceptados: `opengym://rutina`, `/ejercicios`, `/perfil`, `/pagos` (mapeados a `/socio/*`) y prefijos `/socio`, `/trainer`, `/explorador`, `/login`. Push: token registrado en `opengym.pushToken`; cámara nativa vía `@capacitor/camera` con fallback `<input type=file>` en web.
 
 ---
 
@@ -271,6 +340,14 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
   (`video/mp4|webm|quicktime`); streaming con `Range` (206).
 - El catálogo global no incluye imágenes/GIF en el backend: `imgSrc`/`gifSrc` son null-safe
   y los componentes del explorador ocultan la imagen cuando no hay asset.
+- **App móvil**: el explorador (`CatalogExplorer` + `ExerciseRow`/`ExerciseDetail`) muestra el
+  `BodyMap` con músculos estimulados y, si el ejercicio está en el inventario de la sede,
+  la foto/video de la máquina vía blob autenticado (`getMediaBlobUrl`), cacheado por `assetId`.
+  El catálogo (lite/full/lang/aliases) se guarda en IndexedDB por `catalog_version`; si falla la
+  red se usa la copia cacheada (modo offline del explorador). El trainer gestiona el inventario
+  en `/trainer/inventario` y las rutinas en `/trainer/rutinas` (picker solo de `available=true`).
+  El socio sube fotos de perfil/faciales con `POST /me/photos` (máx 5 faciales) y retira
+  consentimiento en `/socio/perfil`.
 
 ---
 
@@ -294,28 +371,34 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
     devuelve `image/jpeg` y `video/mp4`, y borrado.
 - Smokes previos de la iteración: login manager, `/manager`, `/manager/caja`, socios/planes/
   cobros/gastos/managers de admin.
-- Backend `mvnw -B test` (2026-12-18): 15/15 verdes — `TenantIsolationTest` (10 casos) y
+- Backend `mvnw -B test` (2026-12-18): 23/23 verdes — `TenantIsolationTest` (10 casos),
   `MercadoPagoSaasTest` (5: OAuth connect-url/callback, refresh de token, firma webhook MP,
-  job SaaS idempotente + mora, webhook SaaS). CI en `.github/workflows/ci.yml`.
+  job SaaS idempotente + mora, webhook SaaS) y `F3SocioApiTest` (8: `/me`, perfil, historia
+  clínica, fotos/consentimiento, aislamiento de media y alcance por rol del socio).
+- App móvil F3 (2026-12-18): `npm run build` y `npm run build:mobile` OK; proyectos nativos
+  `android/` e `ios/` generados con Capacitor 9.2, permisos de cámara/notificaciones y deep link
+  `opengym://`. En Windows `build:mobile` sincroniza Android (iOS se sincroniza en macOS con
+  `npm run ios`). CI en `.github/workflows/ci.yml` agrega job `app_movile` (`npm ci` + build).
 
 ---
 
 ## 12. Pendientes / roadmap
 
-> Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-16):
+> Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-18):
 
-1. ~~Tests de aislamiento + CI~~: **hecho (2026-12-18)**. `backend/src/test/java/com/opengym/tenancy/TenantIsolationTest.java`
-   (10 casos) y `.github/workflows/ci.yml` (backend `mvnw test` + `package`, backoffice `npm ci` + `npm run build`).
-2. **F3 app_movile**: SPA + Capacitor, cliente de API, caché de catálogo, portal del socio.
-   Sigue siendo el clon legado SvelteKit + SQLite.
-3. **F5 trainer**: UI móvil (mis socios, inventario, editor de rutina, sesiones) y `/rutina`
-   del socio; en el backoffice falta `/admin/trainers` y asignaciones en `/admin`.
+1. ~~Tests de aislamiento + CI~~: **hecho**. `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5) y
+   `F3SocioApiTest` (8); CI con backend (`mvnw test` + `package`), backoffice y app_movile (`npm ci` + build).
+2. ~~F3 app_movile~~: **hecho (2026-12-18)**. SPA + Capacitor (Android/iOS generados), cliente de API
+   con refresh transparente, caché de catálogo en IndexedDB, portal del socio completo (`/socio/*`),
+   shell de trainer (`/trainer/*`), cámara, push y deep links.
+3. **F5 backoffice**: falta `/admin/trainers` con gestión de trainers y asignaciones en el backoffice
+   (la UI móvil de trainer/rutinas y `/socio/rutina` ya están hechas).
 4. **F6 Mercado Pago/SaaS**: backend listo (firma de webhook, OAuth `code→token` + refresh,
    job SaaS, `POST /webhooks/saas`). Falta cobro automático real (preapproval) y botón OAuth en `/owner`.
-5. **Backend**: exponer `audit_log`; endpoints de media de socio (`face`/`profile`) cableados
-   a `gym_users.photo_asset_id`; CSRF double-submit si el backoffice usa cookies para todo.
-6. **F7**: PostgreSQL/RLS, S3, reportes exportables, emails, 2FA.
-7. Reemplazar `scripts/` heredados del explorador (no los usa el backoffice actual).
+5. **Backend**: exponer `audit_log`; CSRF double-submit si el backoffice usa cookies para todo.
+   (Perfil/historia clínica/fotos `/me` y media de socio ya resueltos en F3.)
+6. **F4 inventario móvil**: picker y media del inventario ya integrados en el explorador y editor de rutinas.
+7. **F7**: PostgreSQL/RLS, S3, reportes exportables, emails, 2FA.
 
 ---
 
@@ -344,3 +427,40 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
   `newThisMonth`, `todayVisitsCount`, `yesterdayVisits`, `byPlan`, `last7`, `peakHour`;
   `CashShiftController close` devuelve `payments` y `byMethod`.
 - `.env` / `.env.example`: `SESSION_SECRET` (+ `BACKEND_URL`); se quitó `MEDIA_DIR`.
+
+---
+
+## 14. Notas de la migración F3 — app_movile (2026-12-18)
+
+- **SPA + Capacitor**: `adapter-static` con fallback `index.html`, `ssr=false` global; se eliminaron
+  `src/lib/server/*`, `src/hooks.server.js`, todos los `+*.server.js` y las rutas legacy `admin/`,
+  `manager/`, `api/`, `exercise-media/`, `uploads/`, `registro/`, `logout/`, `scripts/` y `data/`
+  de `app_movile`. `MEDIA_DIR` fuera de `.env/.env.example`; queda `VITE_API_URL`.
+- **API client** (`src/lib/api/`): `apiFetch` contra `VITE_API_URL/api/v1` con Bearer, refresh
+  single-flight en 401 (`POST /auth/refresh`), `ApiError`, y `getMediaBlobUrl` para streams
+  autenticados. Sesión en `session.js` (`opengym.session.v1`), auth store con login/refresh/logout,
+  selección de sede y home por rol. Guards en `src/routes/+layout.js`.
+- **Catálogo offline** (`src/lib/catalog/`): `loadCatalogData` compara `/catalog/version`, baja
+  catálogo full (`lang=en`, size 500 paginado), lite (`lang=es`), lang packs (`es`/`en`) y aliases;
+  cachea en IndexedDB (`opengym-cache`) por versión y cae a la copia local si no hay red. La
+  hidratación legacy (`hydrateCatalogue` con aliases) alimenta al explorador existente y sus
+  traducciones se aplican con `applyLangFromData`.
+- **Explorador**: `CatalogExplorer` con selector de idioma/género; `ExerciseRow`/`ExerciseDetail`
+  muestran `BodyMap` + músculo estimulado y, si el ejercicio está en el inventario de la sede,
+  foto/video de máquina con blob autenticado cacheado. Sin imágenes genéricas (`imgSrc`/`gifSrc`).
+- **Socio**: `/socio` (panel), `/socio/pagos`, `/socio/asistencias`, `/socio/ejercicios`,
+  `/socio/perfil` (PATCH perfil, PUT historia clínica, fotos perfil/faciales con cámara/galería,
+  retiro de consentimiento) y `/socio/rutina` (rutina/día, sesión de hoy, series reps/kg/RPE,
+  terminar sesión e historial de progreso).
+- **Trainer**: `/trainer` (mis socios/asignaciones), `/trainer/inventario` (CRUD + upload
+  foto/video), `/trainer/rutinas` (editor con picker solo de ejercicios `available=true`) y
+  `/trainer/sesiones` (progreso y sesiones recientes).
+- **Capacitor**: `capacitor.config.json` (`com.opengym.app`, `openGym`); `src/lib/native/`
+  (`camera.js`, `push.js`, `deeplinks.js`). `android/` e `ios/` generados: deep link `opengym://`,
+  `POST_NOTIFICATIONS` en Android, `NSCameraUsageDescription`/fotos/background remote-notification
+  y callbacks de push en `AppDelegate.swift`. `build:mobile` usa `scripts/cap-sync.mjs` (Android en
+  Windows; Android+iOS en macOS/Linux).
+- **Backend F3**: `MeController` (`/gyms/{gymId}/me` con perfil, medical, photos, consent/withdraw),
+  `MediaService.createdBy` + bloqueo de lectura de fotos `face/profile` ajenas para `SOCIO`,
+  alcance por rol en `GymUsersController`/`BillingController`/`AttendanceController`/`RoutinesController`,
+  `CorsConfig` (`APP_CORS_ORIGINS`). Tests: `F3SocioApiTest` (8).

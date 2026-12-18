@@ -218,6 +218,13 @@ public class MediaService {
         return count != null && count > 0;
     }
 
+    public Long createdBy(long gymId, long mediaId) {
+        List<Long> rows = jdbc.query("select created_by from media_assets where gym_id = ? and id = ?",
+                (rs, i) -> rs.getObject("created_by") instanceof Number number ? number.longValue() : null,
+                gymId, mediaId);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
     private static String randomSuffix() {
         byte[] bytes = new byte[8];
         RANDOM.nextBytes(bytes);

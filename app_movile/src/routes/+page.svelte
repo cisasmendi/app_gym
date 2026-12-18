@@ -1,1 +1,1 @@
-<!-- The root route only redirects; this component never renders. -->
+<!-- La raíz solo redirige según la sesión. -->

@@ -1,24 +1,99 @@
 <script>
   import '../app.css'
-  import { ROLE_LABEL } from '../lib/gym.js'
+  import { onMount } from 'svelte'
+  import { goto } from '$app/navigation'
+  import { auth, logout, refreshMe, selectGym } from '../lib/stores/auth.js'
+  import { setUnauthorizedHandler } from '../lib/api/client.js'
+  import { initDeepLinks } from '../lib/native/deeplinks.js'
+  import { initPush } from '../lib/native/push.js'
 
-  let { children, data } = $props()
+  let { children } = $props()
 
-  const HOME = { admin: '/admin', manager: '/manager', socio: '/socio' }
-  const home = $derived(data.user ? (HOME[data.user.role] || '/login') : '/login')
+  const ROLE_LABEL = {
+    ADMIN: 'Administrador',
+    MANAGER: 'Manager',
+    TRAINER: 'Trainer',
+    SOCIO: 'Socio',
+    OWNER: 'Owner',
+  }
+
+  function displayName (user) {
+    if (!user) return ''
+    return [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email || ''
+  }
+
+  let signingOut = $state(false)
+
+  async function handleLogout () {
+    signingOut = true
+    await logout()
+    signingOut = false
+    await goto('/login')
+  }
+
+  onMount(() => {
+    setUnauthorizedHandler(() => {
+      goto('/login')
+    })
+    const stopLinks = initDeepLinks(path => { goto(path) })
+    refreshMe().then(() => {
+      if (typeof window !== 'undefined' && window.Capacitor?.isNativePlatform?.()) {
+        initPush({ onNavigate: path => goto(path) })
+      }
+    })
+    return () => {
+      Promise.resolve(stopLinks).then(fn => fn?.()).catch(() => {})
+    }
+  })
+
+  $effect(() => {
+    if ($auth.user && $auth.activeGymId) {
+      initPush({ onNavigate: path => goto(path) })
+    }
+  })
 </script>
 
-{#if data.user}
-  <div class="topbar">
-    <a class="brand" href={home}>🏋️ <span>openGym</span></a>
-    <div class="topbar-right">
-      <span class="badge info">{ROLE_LABEL[data.user.role]}</span>
-      <span class="who">{data.user.first_name || data.user.username}</span>
-      <form method="POST" action="/logout">
-        <button class="btn sm" type="submit">Salir</button>
-      </form>
+{#if $auth.user && !$auth.activeGymId}
+  <main class="auth-wrap">
+    <div class="auth-card card">
+      <div class="auth-brand">openGym</div>
+      <h1>Sin sede asignada</h1>
+      <p class="sub" style="margin-top:8px">
+        Tu cuenta no tiene una sede activa en la app móvil. Si sos owner o administrador,
+        usá el backoffice para gestionar el gimnasio; si sos socio, pedí en recepción que
+        activen tu membresía.
+      </p>
+      <div class="actions" style="margin-top:16px">
+        <button class="btn sm" type="button" disabled={signingOut} onclick={handleLogout}>Salir</button>
+      </div>
     </div>
-  </div>
-{/if}
+  </main>
+{:else}
+  {#if $auth.user}
+    <div class="topbar">
+      <a class="brand" href={$auth.role === 'SOCIO' ? '/socio' : '/trainer'}>openGym</a>
+      <div class="topbar-right">
+        {#if $auth.gyms.length > 1}
+          <select class="input gym-select" aria-label="Sede"
+                  value={$auth.activeGymId ?? ''}
+                  onchange={event => selectGym(Number(event.currentTarget.value))}>
+            {#each $auth.gyms as gym}
+              <option value={gym.gymId}>Sede {gym.gymId}</option>
+            {/each}
+          </select>
+        {/if}
+        <span class="badge info">{ROLE_LABEL[$auth.role] || $auth.role || ''}</span>
+        <span class="who">{displayName($auth.user)}</span>
+        <button class="btn sm" type="button" disabled={signingOut} onclick={handleLogout}>Salir</button>
+      </div>
+    </div>
+  {/if}
 
-{@render children()}
+  {#if $auth.user && $auth.activeGymId}
+    {#key $auth.activeGymId}
+      {@render children()}
+    {/key}
+  {:else}
+    {@render children()}
+  {/if}
+{/if}

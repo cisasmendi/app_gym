@@ -3,10 +3,18 @@
 
   let { items = [] } = $props()
 
-  const isOn = href => {
+  const activeHref = $derived.by(() => {
     const path = page.url.pathname
-    return href === '/' ? path === '/' : path === href || path.startsWith(href + '/')
-  }
+    let best = null
+    for (const item of items || []) {
+      const href = item.href
+      const matches = href === '/' ? path === '/' : (path === href || path.startsWith(href + '/'))
+      if (matches && (!best || href.length > best.length)) best = href
+    }
+    return best
+  })
+
+  const isOn = href => href === activeHref
 </script>
 
 <nav class="nav-tabs" aria-label="Secciones">

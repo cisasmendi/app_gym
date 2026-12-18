@@ -61,6 +61,7 @@ public class GymUsersController {
             @RequestParam(name = "q", required = false) String q,
             @RequestParam(name = "active", required = false) Boolean active) {
 
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
         long gymId = TenantContext.requireGymId();
         StringBuilder sql = new StringBuilder("""
                 select gu.user_id, u.email, u.first_name, u.last_name, u.phone, u.birth_date, u.status,
@@ -79,8 +80,8 @@ public class GymUsersController {
             sql.append(" and gu.active = ").append(active ? "1" : "0");
         }
         if (q != null && !q.isBlank()) {
-            sql.append(" and (lower(u.first_name) like ? or lower(u.last_name) like ? or lower(u.email) like ?)")
-                    .append(" or u.phone like ? or gu.dni like ?");
+            sql.append(" and (lower(u.first_name) like ? or lower(u.last_name) like ? or lower(u.email) like ?")
+                    .append(" or u.phone like ? or gu.dni like ?)");
             String like = "%" + q.trim().toLowerCase() + "%";
             args.add(like);
             args.add(like);

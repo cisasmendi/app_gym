@@ -325,6 +325,8 @@ Documentación con springdoc-openapi en `/swagger-ui.html`.
 
 ## 11. app_movile (SPA + Capacitor)
 
+> Estado: ✅ implementado (2026-12-18). Detalle en §16.4.
+
 - `adapter-static` con fallback, `ssr = false` global.
 - Se eliminan `src/lib/server/*`, `src/hooks.server.js`, todos los `+page.server.js`, las rutas `admin/`, `manager/`, `exercise-media/`, `uploads/` y el `MEDIA_DIR` de `.env`.
 - Nuevo `src/lib/api/` con cliente fetch, refresh transparente del access token y manejo centralizado de errores.
@@ -430,15 +432,15 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 | F0 esqueleto backend | ✅ hecho | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). Test de aislamiento en `backend/src/test/java/com/opengym/tenancy/TenantIsolationTest.java` (10 casos: lectura/escritura cruzada por ruta y parámetro, owner transversal, sede ajena, rol insuficiente, desactivación inmediata). |
 | F1 dominio núcleo | ✅ hecho | Auth (login/refresh rotativo/logout/lockout), usuarios+`gym_users`, planes, membresías, pagos, caja, acceso/asistencia, gastos/recurrentes/categorías, reportes, auditoría. |
 | F2 backoffice BFF | ✅ hecho | Backoffice 100% API vía BFF: tokens en cookies `httpOnly` (`og_at`/`og_rt`), sesión firmada `sid`, sin SQLite. Selector de sede, `/owner` y `/admin/inventario` con upload de foto/video. |
-| F3 app_movile | ❌ sin empezar | Sigue siendo el clon original SvelteKit+SQLite. Sin SPA ni Capacitor. |
-| F4 inventario+media | ✅ backoffice hecho / 🔶 móvil | `GymExerciseController` + `MediaController` (5/50 MB, Range 206, borrado admin). `/admin/inventario` sube foto/video y sirve media por proxy BFF. Falta el picker en app móvil. |
-| F5 trainer/rutinas | 🔶 backend ✅ / UI ❌ | Endpoints completos (ver §16.3). Faltan pantallas de trainer y `/rutina` del socio. |
+| F3 app_movile | ✅ hecho | SPA SvelteKit (`adapter-static`, `ssr=false`) + Capacitor 9.2 (Android/iOS generados). Cliente API con refresh transparente, sesión por rol, caché de catálogo en IndexedDB por `catalog_version`, portal del socio completo, shell de trainer (mis socios, inventario, rutinas, sesiones), `/socio/rutina`, cámara/push/deep links. Sin SQLite ni servidor propio. |
+| F4 inventario+media | ✅ backoffice + móvil | `GymExerciseController` + `MediaController` (5/50 MB, Range 206, borrado admin). `/admin/inventario` sube foto/video y sirve media por proxy BFF; `app_movile` muestra la media del inventario en el explorador y permite gestionarla en `/trainer/inventario`. |
+| F5 trainer/rutinas | ✅ backend + móvil / 🔶 backoffice | Endpoints completos (ver §16.3) y UI móvil: `/trainer` asignaciones, `/trainer/rutinas` editor con picker de inventario disponible, `/trainer/sesiones` progreso, `/socio/rutina` series reps/kg/RPE e historial. Falta `/admin/trainers` y asignaciones en el backoffice. |
 | F6 MP + SaaS | 🔶 backend casi completo | Conexión cifrada AES-GCM, preferencia real, OAuth `connect-url` + `code→token` con `state` firmado y refresh automático, webhook con firma `x-signature` (HMAC-SHA256). Suscripción SaaS con job diario idempotente (`SaasBillingService`) y `POST /webhooks/saas`. **Falta**: cobro automático real contra MP (preapproval) y conciliación; pantallas OAuth en `/owner`. |
 | F7 Postgres/S3/reportes/emails/2FA | ❌ | Pendiente. |
 
-### 16.2 Backend — 15 controladores
+### 16.2 Backend — 16 controladores
 
-`Auth`, `Catalog`, `Media`, `GymExercise`, `Billing`, `Attendance`, `CashShift`, `Expenses`, `Reports`, `Gym`, `GymUsers`, `Routines`, `MercadoPago`, `Saas`, `Owners`.
+`Auth`, `Catalog`, `Media`, `GymExercise`, `Billing`, `Attendance`, `CashShift`, `Expenses`, `Reports`, `Gym`, `GymUsers`, `Me`, `Routines`, `MercadoPago`, `Saas`, `Owners`.
 
 **Cerrado en la última iteración (2026-12-10):**
 - Login por **email o username** (`AuthService.login`: si no trae `@`, matchea el local-part del email).
@@ -449,11 +451,23 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 - MP: OAuth real (`GET /owners/{id}/mercadopago/connect-url` + `POST .../oauth/callback`, `state` HMAC con expiración), tokens cifrados con `token_expires_at` y refresh automático ante vencimiento, webhook con validación de firma `x-signature` (401 si inválida). Migración `V2__mp_oauth.sql`.
 - SaaS: `SaasBillingService` (`@Scheduled`, cron `SAAS_BILLING_CRON`) factura una vez por período, marca `past_due` pasada la gracia (`SAAS_GRACE_DAYS`) y `POST /webhooks/saas` aprueba/rechaza por `provider_ref` reactivando la suscripción.
 
+**Cerrado en la iteración 2026-12-18 (F3 backend):**
+- `MeController` en `/api/v1/gyms/{gymId}/me`: `GET/PATCH` perfil, `GET/PUT /medical` (trim, máx 2000,
+  actualiza `medical_updated_at`), `GET/POST /photos` (`kind=face|profile`, máx 5 faciales, consentimiento
+  y `photo_asset_id`), `DELETE /photos/{id}`, `POST /consent/withdraw` (borra fotos faciales propias).
+  Auditoría: `profile.update`, `medical.update`, `photos.upload`, `photos.delete`, `consent.withdraw`.
+- Media: `MediaService.createdBy`; `GET /media/{id}` bloquea a `SOCIO` leer fotos `face`/`profile` ajenas (403).
+- Alcance por rol: `GymUsersController.list` solo ADMIN/MANAGER/TRAINER; `BillingController` socios solo
+  self (`/members/{userId}`) y `/payments` forzado a `userId=actor`; `AttendanceController` occupancy/today/attempts
+  staff y `/attendance/members/{userId}` socio solo self; `RoutinesController` assignments y sesiones propias
+  para `SOCIO`, `/socios/{userId}/progress` solo self.
+- CORS: `CorsConfig` (`APP_CORS_ORIGINS`, default `*`), `SecurityConfig.cors`, headers expuestos
+  `Content-Range`/`Accept-Ranges`/`Content-Length`.
+- Tests: `F3SocioApiTest` (8 casos). Suite completa: 23/23 verdes.
+
 **Pendientes backend:**
 - MP/SaaS: cobro automático real contra MP (preapproval/suscripción recurrente) y conciliación; el job SaaS hoy genera el pago `pending`, no debita.
 - Exponer `audit_log` (se escribe pero no hay endpoint de lectura).
-- Endpoints de media de socio (`face`/`profile`) cableados a `gym_users.photo_asset_id`
-  (hoy el campo existe en la entidad pero ningún PATCH lo setea).
 - CSRF double-submit si el backoffice pasa a usar cookies para todo.
 - Botón/flujo OAuth de MP en `/owner` (hoy la UI usa conexión manual; el endpoint OAuth ya existe).
 - `docs/api-backend.md` es el contrato vivo; mantenerlo sincronizado.
@@ -475,9 +489,33 @@ Estado: **ninguna ruta toca SQLite**. Todo pasa por el backend Spring vía BFF.
 - Eliminados: `db.js`, `schema.js`, `catalog.js`, `media.js`, `uploads.js`, rutas `exercise-media/`, `uploads/`, `/socio/*`, `/registro`, `scripts/seed-db.mjs`.
 - `.env` / `.env.example` — `BACKEND_URL` + `SESSION_SECRET` (secreto HMAC de `sid`).
 
-### 16.4 app_movile — sin tocar
+### 16.4 app_movile — F3 cerrado (SPA + Capacitor)
 
-Toda F3: `adapter-static` + `ssr=false`, `src/lib/api/` con refresh transparente, stores/guards, caché de catálogo en IndexedDB, `/trainer` (mis socios, inventario, editor de rutina, sesiones), `/rutina` del socio (series reps/kg/RPE), Capacitor (cámara, push, deep links).
+Estado: **SPA SvelteKit 3 + Capacitor 9.2**, sin capa server ni SQLite. `adapter-static` con
+fallback `index.html`, `ssr = false` global, `src/hooks.server.js` y `+*.server.js` eliminados,
+rutas legacy `admin/`, `manager/`, `api/`, `exercise-media/`, `uploads/`, `registro/`, `logout/`
+eliminadas. `.env/.env.example`: solo `VITE_API_URL`.
+
+- `src/lib/api/client.js`: `apiFetch` contra `/api/v1` con Bearer, refresh single-flight en 401,
+  `ApiError`, `getMediaBlobUrl` para media autenticada cacheada. `session.js`: sesión persistida
+  (`opengym.session.v1`), tokens, sede/rol activos, home por rol.
+- `src/lib/stores/`: auth (login/refresh/logout, selección de sede), inventory (inventario de la sede).
+- `src/lib/catalog/`: caché IndexedDB (`opengym-cache`) por `catalog_version` con catálogo full/lite,
+  lang packs (`es`/`en`) y aliases; fallback offline y `applyLangFromData` para el explorador.
+- `src/lib/native/`: `camera.js` (`@capacitor/camera` + fallback web), `deeplinks.js` (`opengym://`
+  → `/socio/*`, `/trainer`, `/explorador`, `/login`), `push.js` (`@capacitor/push-notifications`).
+- `src/routes/+layout.js`: guards de sesión/rol; `/login`; `/socio` (panel, pagos, asistencias,
+  ejercicios, perfil con datos/historia clínica/fotos/consentimiento, rutina con sesión y series);
+  `/trainer` (mis socios, inventario con upload foto/video, editor de rutinas con picker de
+  disponibles, seguimiento/progreso); `/explorador` con `CatalogExplorer`.
+- Explorador: `ExerciseRow`/`ExerciseDetail` muestran `BodyMap` + músculo estimulado y media real
+  del inventario de la sede (sin imágenes genéricas).
+- Capacitor: `capacitor.config.json` (`com.opengym.app`), `android/` e `ios/` generados con deep
+  link `opengym://`, `POST_NOTIFICATIONS`, permisos de cámara/fotos y background remote-notification.
+  `build:mobile` (`vite build && node scripts/cap-sync.mjs`) sincroniza Android en Windows y
+  Android+iOS en macOS/Linux; `npm run ios` para Xcode.
+- CI: job `app_movile` (`npm ci` + `npm run build`); `.gitignore` excluye `node_modules`, build,
+  `.env` y artefactos nativos (incluido el symlink SPM `ios/App/CapApp-SPM/symlinks`).
 
 ### 16.5 Cómo correr y verificar (dev)
 
@@ -492,6 +530,13 @@ java -jar target\backend-0.1.0.jar   # 8080; seeding del catálogo tarda ~30-45s
 cd app_backoffice
 npm run build
 $env:BACKEND_URL='http://localhost:8080'; $env:SESSION_SECRET='<hex>'; node build
+
+# App móvil (SPA + Capacitor)
+cd app_movile
+npm install
+$env:VITE_API_URL='http://localhost:8080'
+npm run build          # o npm run dev
+npm run build:mobile   # build + cap sync (Android en Windows; Android+iOS en macOS/Linux)
 ```
 
 Smoke scripts (en `%TEMP%\opencode\`): `auth-smoke.ps1`, `catalog-smoke.ps1`, `media-inventory-smoke.ps1`, `billing-smoke.ps1`, `full-smoke.ps1`, `backend-gaps-smoke.ps1`, `backoffice-auth-smoke.mjs`, `bo-f2-smoke3.mjs` (E2E F2: login BFF, `/owner`, `/admin/inventario` + upload/proxy, `/payments`, catálogo).
@@ -500,14 +545,18 @@ Credenciales demo (gym 1, owner 1, password `Demo1234!`): `owner@`, `admin@`, `m
 
 ### 16.6 Estado git
 
-`backend/`, `app_backoffice/`, `app_movile/` siguen **sin commit de baseline**. Último commit conocido: `ee13767`. La migración F2 quedó **sin commitear**: muchos archivos modificados en `app_backoffice/` y `backend/` (Billing/Catalog/Reports/CashShift), borrados de la capa SQLite y rutas nuevas (`owner/`, `admin/inventario/`, `api/media/`). Conviene un commit de arranque para revisar diffs.
+Commits de la iteración: `7fccd55` (F6: OAuth MP, firma de webhook y facturación SaaS), `315bdc2`
+(tests de aislamiento multi-tenant + CI) y el commit de cierre de F3 (2026-12-18) con backend
+(`MeController`, `CorsConfig`, alcance por rol, `F3SocioApiTest`), `app_movile` (SPA + Capacitor,
+`android/` e `ios/` generados) y docs sincronizados. Base anterior: `86ecb7d`.
 
 ### 16.7 Próximos pasos (en orden)
 
-1. **Calidad**: ✅ hecho (2026-12-18). `TenantIsolationTest` (10 casos) + `.github/workflows/ci.yml` (backend `mvnw test`/`package`, backoffice `npm ci` + `npm run build`).
-2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y rutas `exercise-media`/`uploads`/`socio`/`registro` eliminados; selector de sede + `/owner` + `/admin/inventario` con foto/video.
-3. **F6**: ✅ backend (2026-12-18): firma de webhook MP + OAuth `code→token` + refresh + job SaaS + `/webhooks/saas` (`MercadoPagoSaasTest`). Pendiente: preapproval real y UI OAuth en `/owner`.
-4. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.
-5. **F5 UI**: pantallas de trainer, `/rutina` del socio y `/admin/trainers` con asignaciones en el backoffice.
-6. **Quick wins backend**: exponer `audit_log` + media de socio (`face`/`profile`) + PATCH de `photo_asset_id`.
-7. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.
+1. **Calidad**: ✅ hecho. `TenantIsolationTest` (10) + `MercadoPagoSaasTest` (5) + `F3SocioApiTest` (8); CI con backend, backoffice y app_movile.
+2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; capa SQLite y rutas legacy eliminadas; selector de sede + `/owner` + `/admin/inventario`.
+3. **F6**: ✅ backend (2026-12-18): firma de webhook MP + OAuth `code→token` + refresh + job SaaS + `/webhooks/saas`. Pendiente: preapproval real y UI OAuth en `/owner`.
+4. **F3**: ✅ cerrado (2026-12-18). `app_movile` SPA + Capacitor, cliente API, caché de catálogo, portal del socio, trainer, cámara/push/deep links.
+5. **F5 UI backoffice**: `/admin/trainers` con gestión de trainers y asignaciones (la UI móvil de trainer/rutinas y `/socio/rutina` ya están hechas).
+6. **F4 picker móvil**: ✅ integrado en explorador y editor de rutinas.
+7. **Quick wins backend**: exponer `audit_log`; CSRF double-submit si el backoffice usa cookies para todo; botón OAuth MP en `/owner`.
+8. **F7**: PostgreSQL+RLS, `S3Storage`, exports, emails, 2FA.

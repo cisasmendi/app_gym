@@ -1,7 +1,7 @@
 {
-  "name": "opengym-gym-manager",
+  "name": "opengym-mobile",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.6.0",
   "type": "module",
   "imports": {
     "#lib": "./src/lib",
@@ -10,18 +10,24 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build",
-    "start": "node build",
     "preview": "vite preview",
     "prepare": "svelte-kit sync",
-    "predev": "node scripts/seed-db.mjs --if-missing",
-    "db:seed": "node scripts/seed-db.mjs",
-    "db:reset": "node scripts/seed-db.mjs --reset",
-    "sync": "node scripts/sync-openGym.mjs",
-    "parity": "node scripts/parity.mjs",
-    "translate:desc": "node scripts/translate-descriptions.mjs"
+    "build:mobile": "vite build && node scripts/cap-sync.mjs",
+    "cap:sync": "cap sync",
+    "android": "cap sync android && cap open android",
+    "ios": "cap sync ios && cap open ios"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/camera": "^9.0.1",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/ios": "^9.2.0",
+    "@capacitor/push-notifications": "^9.0.2"
   },
   "devDependencies": {
-    "@sveltejs/adapter-node": "^6.0.7",
+    "@capacitor/cli": "^9.2.0",
+    "@sveltejs/adapter-static": "^4.0.1",
     "@sveltejs/kit": "^3.5.2",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "svelte": "^5.60.2",

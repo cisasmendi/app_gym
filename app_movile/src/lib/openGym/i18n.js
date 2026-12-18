@@ -1,12 +1,14 @@
-// Svelte shell around i18n-core.js. Language packs and detail packs now come from the
-// SQLite-backed API instead of static imports, so the 5 MB of translations no longer
-// ship in the browser bundle.
+// Svelte shell around i18n-core.js. Los packs de idioma y los detalles salen del
+// backend (/catalog/lang/{lang}) y se reutilizan desde la caché IndexedDB del catálogo.
 import { writable } from 'svelte/store'
 import {
   LANGS, RTL_LANGS, t, tn, instrFor, descFor, exerciseNameFor, exerciseNameSearchText,
   exerciseNameClass, getLang, getVersion, baseLang, _setLangState, _setDetails,
   _setDetailsLoader, _detailsFailed,
 } from './i18n-core.js'
+import {
+  getLangData, packsFromLangData, detailsFromLangData,
+} from '../catalog/cache.js'
 
 export {
   LANGS, RTL_LANGS, t, tn, instrFor, descFor, exerciseNameFor, exerciseNameSearchText,
@@ -24,15 +26,9 @@ const notifyDetails = () => detailsVersion.update(n => n + 1)
 
 let detailsLoaded = false
 
-const pickLang = next => (SUPPORTED.has(next) ? next : 'en')
+const pickLang = next => (SUPPORTED.has(next) ? next : 'es')
 
-async function fetchJson (url) {
-  const response = await fetch(url, { headers: { accept: 'application/json' } })
-  if (!response.ok) throw new Error(`Request failed (${response.status}): ${url}`)
-  return response.json()
-}
-
-/** Apply packs that are already in hand (the initial page load comes this way). */
+/** Apply packs that are already in hand (dict/instr/names + lang). */
 export function applyLang (next, packs = {}) {
   const l = pickLang(next)
   _setLangState(l, packs.dict || {}, packs.instr || null, packs.names || null, false, false)
@@ -44,22 +40,38 @@ export function applyLang (next, packs = {}) {
   return l
 }
 
-/** Switch language: fetch that language's packs from SQLite and remember the choice. */
+/** Apply language from cached/remote packs. */
+export async function applyLangFromData (next, data) {
+  const l = pickLang(next)
+  const packs = packsFromLangData(l, data)
+  applyLang(l, packs)
+  if (l === 'en') {
+    detailsLoaded = false
+    _setDetails(null, null, null, l)
+  }
+  return l
+}
+
+/** Switch language: load that language's packs and remember the choice. */
 export async function setLang (next) {
   const l = pickLang(next)
-  const packs = await fetchJson(`/api/lang/${encodeURIComponent(l)}`)
-  applyLang(l, packs)
+  const data = await getLangData(l)
+  await applyLangFromData(l, data)
   if (typeof document !== 'undefined') {
+    localStorage.setItem('nuevo_pagina.lang', l)
     document.cookie = `lang=${l}; path=/; max-age=31536000; samesite=lax`
   }
-  if (detailsLoaded) await loadDetails()
+  detailsLoaded = false
+  if (l !== 'en') await loadDetails()
   return l
 }
 
 async function loadDetails () {
   const l = getLang()
   try {
-    const data = await fetchJson(`/api/details?lang=${encodeURIComponent(l)}`)
+    const enData = await getLangData('en')
+    const curData = l === 'en' ? null : await getLangData(l)
+    const data = detailsFromLangData(l, enData, curData)
     detailsLoaded = true
     const current = _setDetails(data.enInstr, data.enDesc, data.descs, l)
     notifyDetails()

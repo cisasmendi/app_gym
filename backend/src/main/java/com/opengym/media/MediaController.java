@@ -42,7 +42,15 @@ public class MediaController {
             @PathVariable("id") long id,
             @RequestHeader(value = "Range", required = false) String range) {
 
-        return mediaService.stream(TenantContext.requireGymId(), id, range);
+        long gymId = TenantContext.requireGymId();
+        MediaService.MediaInfo info = mediaService.find(gymId, id);
+        if (("face".equals(info.kind()) || "profile".equals(info.kind())) && "SOCIO".equals(TenantContext.role())) {
+            Long owner = mediaService.createdBy(gymId, id);
+            if (owner == null || !owner.equals(TenantContext.requireUserId())) {
+                throw new TenantContext.ForbiddenException("La foto pertenece a otro socio");
+            }
+        }
+        return mediaService.stream(gymId, id, range);
     }
 
     @DeleteMapping("/{id}")

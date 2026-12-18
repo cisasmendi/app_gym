@@ -5,6 +5,7 @@
 
   const items = [
     { href: '/socio', label: 'Mi membresía' },
+    { href: '/socio/rutina', label: 'Rutina' },
     { href: '/socio/ejercicios', label: 'Ejercicios' },
     { href: '/socio/pagos', label: 'Pagos' },
     { href: '/socio/asistencias', label: 'Asistencias' },
@@ -14,4 +15,3 @@
 
 <RoleNav {items} />
 {@render children()}
-

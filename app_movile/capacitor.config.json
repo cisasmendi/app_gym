@@ -1,0 +1,8 @@
+{
+  "appId": "com.opengym.app",
+  "appName": "openGym",
+  "webDir": "build",
+  "server": {
+    "androidScheme": "https"
+  }
+}

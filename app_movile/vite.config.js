@@ -1,13 +1,13 @@
 import { defineConfig } from 'vite'
 import { sveltekit } from '@sveltejs/kit/vite'
-import adapter from '@sveltejs/adapter-node'
+import adapter from '@sveltejs/adapter-static'
 
-// Exercise media is served by the /exercise-media route (real files when MEDIA_DIR exists,
-// a local placeholder otherwise), so no Vite middleware is needed here.
+// SPA estática para Capacitor (Android/iOS) y web. El fallback `index.html` sirve
+// cualquier ruta del cliente; toda la app corre con ssr=false.
 export default defineConfig({
   plugins: [
     // In SvelteKit 3 the app config lives here, not in svelte.config.js.
-    sveltekit({ adapter: adapter() }),
+    sveltekit({ adapter: adapter({ fallback: 'index.html' }) }),
   ],
   build: { target: 'es2022' },
 })

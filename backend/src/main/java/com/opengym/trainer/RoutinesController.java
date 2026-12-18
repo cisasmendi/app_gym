@@ -56,6 +56,10 @@ public class RoutinesController {
             @RequestParam(name = "active", required = false) Boolean active) {
 
         long gymId = TenantContext.requireGymId();
+        Long actor = TenantContext.requireUserId();
+        if ("SOCIO".equals(TenantContext.role())) {
+            trainerUserId = null;
+        }
         StringBuilder sql = new StringBuilder("""
                 select a.id, a.trainer_user_id, a.socio_user_id, a.active, a.since,
                        t.first_name as trainer_first, t.last_name as trainer_last,
@@ -65,6 +69,10 @@ public class RoutinesController {
                 join users s on s.id = a.socio_user_id
                 where a.gym_id = ?""");
         List<Object> args = new ArrayList<>(List.of(gymId));
+        if ("SOCIO".equals(TenantContext.role())) {
+            sql.append(" and a.socio_user_id = ?");
+            args.add(actor);
+        }
         if (trainerUserId != null) {
             sql.append(" and a.trainer_user_id = ?");
             args.add(trainerUserId);
@@ -364,10 +372,16 @@ public class RoutinesController {
             @RequestBody(required = false) Map<String, Object> request) {
 
         long gymId = TenantContext.requireGymId();
-        Integer exists = jdbc.queryForObject(
-                "select count(*) from workout_sessions where gym_id = ? and id = ?", Integer.class, gymId, id);
-        if (exists == null || exists == 0) {
+        Map<String, Object> session = jdbc.query("""
+                select socio_user_id from workout_sessions where gym_id = ? and id = ?""",
+                rs -> rs.next() ? Map.<String, Object>of("socioUserId", rs.getLong("socio_user_id")) : null,
+                gymId, id);
+        if (session == null) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Sesión inexistente");
+        }
+        if ("SOCIO".equals(TenantContext.role())
+                && !TenantContext.requireUserId().equals(session.get("socioUserId"))) {
+            throw new TenantContext.ForbiddenException("La sesión pertenece a otro socio");
         }
         String notes = request != null && request.get("notes") instanceof String value ? value : null;
         jdbc.update("update workout_sessions set finished_at = ?, notes = coalesce(?, notes) where id = ?",

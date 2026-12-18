@@ -47,3 +47,22 @@ jobs:
         run: npm ci
       - name: Build
         run: npm run build
+
+  app_movile:
+    name: App móvil (build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app_movile
+    steps:
+      - uses: actions/checkout@v4
+      - name: Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: app_movile/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Build SPA
+        run: npm run build

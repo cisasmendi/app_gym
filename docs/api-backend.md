@@ -65,7 +65,14 @@ Roles de sede: `ADMIN`, `MANAGER`, `TRAINER`, `SOCIO` (+ `OWNER` transversal).
 | Borrar inventario/media | solo ADMIN (+OWNER) |
 | Rutinas / asignaciones / sesiones | ADMIN, MANAGER, TRAINER (+OWNER); SOCIO solo lee/registra lo propio |
 | Acceso y asistencia | ADMIN, MANAGER, TRAINER (+OWNER) |
-| Ver pagos/reportes propios del socio | SOCIO (vía sus rutinas y asistencia) |
+| Autoservicio propio (`/me`, `/payments`, `/attendance/members/{userId}`, `/socios/{userId}/progress`) | SOCIO solo su propio `userId`; nunca puede consultar a otro socio |
+
+Reglas de alcance para `SOCIO` (revalidadas contra el usuario del token):
+- `GET /users`, `GET /members`, `GET /attendance/occupancy|today|attempts`, `GET /trainers` y `GET /members/{userId}` ajeno → 403 (staff).
+- `GET /payments` fuerza `userId = actor`; `GET /attendance/members/{userId}` y `GET /socios/{userId}/progress` solo el propio; `GET /routines` ignora `socioUserId`/filtros y devuelve solo las propias; `POST /workout-sessions/{id}/sets|finish` exige sesión propia.
+- `GET /media/{id}` de una foto `face`/`profile` ajena → 403.
+
+CORS (`CorsConfig`, `APP_CORS_ORIGINS` / `app.cors.allowed-origins`, default `*`): permite `GET/POST/PUT/PATCH/DELETE/OPTIONS`, cualquier header y expone `Content-Range`, `Accept-Ranges`, `Content-Length`. Solo bearer tokens; sin cookies cross-origin.
 
 ---
 
@@ -116,8 +123,8 @@ Sin transcodificación. Límites: foto 5 MB, video 50 MB. Mimes: `image/jpeg|png
 
 | Endpoint | Método | Roles | Descripción |
 |---|---|---|---|
-| `/api/v1/gyms/{gymId}/media?kind=photo\|video\|thumb\|face\|profile\|invoice` | POST | ADMIN/MANAGER/TRAINER | multipart `file`. Devuelve `{id, gymId, kind, mime, sizeBytes, createdAt}` |
-| `/api/v1/gyms/{gymId}/media/{id}` | GET | cualquiera de la sede | Stream. Soporta `Range` → 206 con `Content-Range` (chunk máx 8 MB) |
+| `/api/v1/gyms/{gymId}/media?kind=photo\|video\|thumb\|face\|profile\|invoice` | POST | ADMIN/MANAGER/TRAINER | multipart `file`. Devuelve `{id, gymId, kind, mime, sizeBytes, createdAt}`. Las fotos `face`/`profile` del socio se suben por `/gyms/{gymId}/me/photos` |
+| `/api/v1/gyms/{gymId}/media/{id}` | GET | cualquiera de la sede | Stream. Soporta `Range` → 206 con `Content-Range` (chunk máx 8 MB). Un `SOCIO` no puede leer una foto `face`/`profile` de otro socio → 403 |
 | `/api/v1/gyms/{gymId}/media/{id}` | DELETE | ADMIN | Borra fila + archivo y desvincula referencias |
 
 ```bash
@@ -262,6 +269,28 @@ Un solo check-in abierto por socio: si ya está adentro, el scan no duplica la v
 
 Si el email ya existe como usuario global, se reutiliza la identidad y solo se agrega el vínculo a la sede (multi-gym).
 
+### 14.1 Autoservicio del socio (`/me`)
+
+Cualquier usuario con fila en `gym_users` de la sede opera **solo sus propios datos**; si no pertenece a la sede → 404. Cada mutación audita (`profile.update`, `medical.update`, `photos.upload`, `photos.delete`, `consent.withdraw`).
+
+| Endpoint | Método | Descripción |
+|---|---|---|
+| `/api/v1/gyms/{gymId}/me` | GET | `{userId, email, firstName, lastName, phone, birthDate, createdAt, role, dni, active, status, consentAt, consentVersion, photoAssetId, medicalConditions, medications, allergies, medicalNotes, medicalUpdatedAt}` |
+| `/api/v1/gyms/{gymId}/me` | PATCH | Parcial `{firstName, lastName, phone, email, birthDate}`; email único → 409 |
+| `/api/v1/gyms/{gymId}/me/medical` | GET | `{medicalConditions, medications, allergies, medicalNotes, medicalUpdatedAt}` |
+| `/api/v1/gyms/{gymId}/me/medical` | PUT | Reemplaza los 4 campos clínicos (trim, máx 2000 c/u, vacío → null) y actualiza `medicalUpdatedAt` |
+| `/api/v1/gyms/{gymId}/me/photos` | GET | `{items:[{id, kind, mime, sizeBytes, createdAt, url}], faceCount, maxFacePhotos:5, profilePhotoId}` |
+| `/api/v1/gyms/{gymId}/me/photos?kind=face\|profile` | POST | multipart `file`. `face`: máx 5 (400 si se supera), setea `consentAt`/`consentVersion` y pasa `pending_photos` → `active`. `profile`: reemplaza `gym_users.photo_asset_id` y borra la foto anterior. Devuelve `{id, gymId, kind, mime, sizeBytes, createdAt, faceCount}` |
+| `/api/v1/gyms/{gymId}/me/photos/{id}` | DELETE | Solo fotos propias `face`/`profile`; devuelve `{ok, id}` |
+| `/api/v1/gyms/{gymId}/me/consent/withdraw` | POST | Borra todas las fotos `face` propias, limpia consentimiento y vuelve a `pending_photos`; devuelve `{ok, removed, consentAt:null, status}` |
+
+```json
+POST /api/v1/gyms/1/me/photos?kind=face
+Content-Type: multipart/form-data  (file=@rostro.jpg)
+
+{ "id": 12, "gymId": 1, "kind": "face", "mime": "image/jpeg", "sizeBytes": 84213, "createdAt": "2026-12-18T12:00:00Z", "faceCount": 1 }
+```
+
 ---
 
 ## 15. Trainers y rutinas
@@ -369,6 +398,7 @@ OAuth y tokens (`MercadoPagoService`):
 | `app.demo.seed` | `true` | sembrar owner/gym/usuarios demo |
 | `app.demo.password` | `Demo1234!` | password de los demo |
 | `app.catalog.seed-on-start` | `true` | carga idempotente del catálogo |
+| `APP_CORS_ORIGINS` (`app.cors.allowed-origins`) | `*` | orígenes permitidos para la app móvil/backoffice en dev; lista separada por comas o `*` |
 
 Usuarios demo (gym 1, owner 1): `owner@`, `admin@`, `manager@`, `trainer@`, `socio@demo.gym`.
 
@@ -422,5 +452,4 @@ node scripts/export-catalog.mjs [ruta/app.db]
 5. Reportes: falta serie temporal, export CSV y cierre contable mensual.
 6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
 7. `audit_log`: se escribe pero no hay endpoint de lectura.
-8. Media de socio (`face`/`profile`): `gym_users.photo_asset_id` existe pero ningún endpoint lo actualiza.
-9. ~~Sin `backend/src/test/`~~: `TenantIsolationTest` (aislamiento, criterio F0) + `MercadoPagoSaasTest` (F6) y CI. Tests: 15/15 verdes.
+8. `backend/src/test/`: `TenantIsolationTest` (10), `MercadoPagoSaasTest` (5) y `F3SocioApiTest` (8) — 23/23 verdes. CI incluye backend (tests + package), backoffice (build) y app_movile (build).

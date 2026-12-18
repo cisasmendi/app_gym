@@ -108,6 +108,7 @@ public class AttendanceController {
 
     @GetMapping("/attendance/occupancy")
     public Map<String, Object> occupancy() {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
         long gymId = TenantContext.requireGymId();
         List<Map<String, Object>> inside = jdbc.query("""
                 select a.id, a.user_id, u.first_name, u.last_name, a.check_in_at
@@ -127,6 +128,7 @@ public class AttendanceController {
 
     @GetMapping("/attendance/today")
     public Map<String, Object> today(@RequestParam(name = "limit", defaultValue = "50") int limit) {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
         long gymId = TenantContext.requireGymId();
         String from = Dates.today() + "T00:00:00Z";
         List<Map<String, Object>> rows = jdbc.query("""
@@ -157,6 +159,10 @@ public class AttendanceController {
             @RequestParam(name = "limit", defaultValue = "100") int limit) {
 
         long gymId = TenantContext.requireGymId();
+        if ("SOCIO".equals(TenantContext.role())
+                && !TenantContext.requireUserId().equals(userId)) {
+            throw new TenantContext.ForbiddenException("Un socio solo puede ver su propia asistencia");
+        }
         StringBuilder sql = new StringBuilder("""
                 select id, check_in_at, check_out_at, method_in, method_out from attendance
                 where gym_id = ? and user_id = ?""");
@@ -185,6 +191,7 @@ public class AttendanceController {
 
     @GetMapping("/access/attempts")
     public Map<String, Object> attempts(@RequestParam(name = "limit", defaultValue = "30") int limit) {
+        TenantContext.requireRole("ADMIN", "MANAGER", "TRAINER");
         long gymId = TenantContext.requireGymId();
         List<Map<String, Object>> rows = jdbc.query("""
                 select a.id, a.user_id, u.first_name, u.last_name, a.at, a.method, a.result, a.message

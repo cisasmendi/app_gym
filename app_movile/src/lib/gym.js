@@ -1,4 +1,4 @@
-// Client-safe formatting helpers (no node imports).
+// Formato y etiquetas de cliente (fechas, dinero, roles, estados) para la API v1.
 export const money = cents =>
   new Intl.NumberFormat('es-AR', {
     style: 'currency',
@@ -27,19 +27,21 @@ export const timeOnly = iso => {
 
 export const fullName = user => {
   if (!user) return '—'
-  return [user.first_name, user.last_name].filter(Boolean).join(' ') || user.username || '—'
+  return [user.firstName, user.lastName].filter(Boolean).join(' ') || user.email || '—'
 }
 
 export const initials = user => {
-  const parts = [user?.first_name, user?.last_name].filter(Boolean)
-  if (!parts.length) return (user?.username || '?').slice(0, 2).toUpperCase()
+  const parts = [user?.firstName, user?.lastName].filter(Boolean)
+  if (!parts.length) return (user?.email || '?').slice(0, 2).toUpperCase()
   return parts.map(part => part[0]).join('').slice(0, 2).toUpperCase()
 }
 
 export const ROLE_LABEL = {
-  admin: 'Administrador',
-  manager: 'Manager',
-  socio: 'Socio',
+  OWNER: 'Owner',
+  ADMIN: 'Administrador',
+  MANAGER: 'Manager',
+  TRAINER: 'Trainer',
+  SOCIO: 'Socio',
 }
 
 export const METHOD_LABEL = {

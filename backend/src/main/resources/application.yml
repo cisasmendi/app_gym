@@ -61,6 +61,8 @@ app:
     grace-days: ${SAAS_GRACE_DAYS:5}
   web:
     backoffice-url: ${BACKOFFICE_URL:http://localhost:5173}
+  cors:
+    allowed-origins: ${APP_CORS_ORIGINS:*}
   media:
     photo-max-bytes: 5242880
     video-max-bytes: 52428800
