@@ -310,6 +310,13 @@ Los ítems deben apuntar a ejercicios `available=1` de la misma sede. `status`: 
 | `/api/v1/saas/plans` | GET | autenticado | Planes SaaS activos |
 | `/api/v1/owners/{ownerId}/subscription` | GET/PUT | OWNER | Suscripción SaaS (separada de los cobros del gym) |
 | `/api/v1/owners/{ownerId}/saas-payments` | GET | OWNER | Historial de pagos SaaS |
+| `/api/v1/webhooks/saas` | POST | público | `{providerRef, status, ownerId?}` → aprueba/rechaza pago SaaS por `provider_ref` (idempotente); aprobar reactiva `past_due` |
+
+Job de facturación SaaS (`SaasBillingService`, cron `SAAS_BILLING_CRON`, default 06:00):
+por cada suscripción `active`/`past_due` con `next_billing_at <= hoy` crea un
+`saas_payments` `pending` por el precio del plan (una vez por período) y avanza
+`next_billing_at` un mes; si la mora supera `SAAS_GRACE_DAYS` (5) la suscripción pasa a
+`past_due`. El cobro automático real contra Mercado Pago (preapproval) sigue pendiente.
 
 ---
 
@@ -319,18 +326,25 @@ Tokens OAuth guardados **cifrados** (AES-GCM, clave `MP_ENC_KEY`).
 
 | Endpoint | Método | Descripción |
 |---|---|---|
-| `/api/v1/owners/{ownerId}/mercadopago` | GET | `{connected, mpUserId, liveMode, connectedAt, updatedAt}` |
-| `/api/v1/owners/{ownerId}/mercadopago` | PUT | `{accessToken, refreshToken?, mpUserId?, liveMode?}` |
+| `/api/v1/owners/{ownerId}/mercadopago` | GET | `{connected, mpUserId, liveMode, connectedAt, updatedAt, tokenExpiresAt}` |
+| `/api/v1/owners/{ownerId}/mercadopago/connect-url` | GET | URL de autorización OAuth de MP + `state` firmado (HMAC, expira en 10 min) |
+| `/api/v1/owners/{ownerId}/mercadopago/oauth/callback` | POST | `{code, state}` → canjea `code` por access + refresh token (cifrados) |
+| `/api/v1/owners/{ownerId}/mercadopago` | PUT | Carga manual (fallback): `{accessToken, refreshToken?, mpUserId?, liveMode?}` |
 | `/api/v1/owners/{ownerId}/mercadopago` | DELETE | Desconecta |
 | `/api/v1/owners/{ownerId}/payments/{paymentId}/mercadopago/preference` | POST | Crea preferencia real contra la API de MP para un pago `pending`; devuelve `{preferenceId, initPoint}` |
-| `/api/v1/webhooks/mercadopago` | POST | Público. `{type, externalReference, status, paymentId}` |
+| `/api/v1/webhooks/mercadopago` | POST | Público. `{type, externalReference, status, paymentId}` + headers `x-signature` / `x-request-id` |
 
 Flujo de cobro por MP:
 1. `POST /memberships` con `method=mercadopago`, `status=pending` → pago pendiente, membresía intacta.
-2. `POST .../preference` → link de pago (`init_point`) y `provider_ref` guardado.
+2. `POST .../preference` → link de pago (`init_point`) y `provider_ref` guardado (usa el access token vigente).
 3. Webhook con `externalReference = paymentId` y `status=approved|rejected` → pago aprobado/rechazado; si aprueba, se crea/renueva la membresía con la misma regla de apilado y se vincula `membership_id`.
 
-Límites conocidos: el webhook **no verifica firma** todavía y el intercambio OAuth (`code → token`) se carga a mano. Ambos documentados como pendientes antes de producción.
+OAuth y tokens (`MercadoPagoService`):
+- `connect-url` arma `{oauth-base}?client_id=…&response_type=code&platform_id=mp&state=…&redirect_uri=…`.
+- El `state` es `ownerId:userId:exp:hmac` y se valida en el callback (owner, firma y expiración).
+- `POST {api-base}/oauth/token` (`grant_type=authorization_code`) devuelve `access_token`, `refresh_token`, `user_id`, `expires_in`, `live_mode`; se guardan cifrados y con `token_expires_at`.
+- Al usar el token, si vence en ≤5 min se refresca solo con `grant_type=refresh_token`.
+- Firma del webhook: header `x-signature: ts=…,v1=…`; `v1` = HMAC-SHA256 del secreto `MP_WEBHOOK_SECRET` sobre `id:<externalReference>;request-id:<x-request-id>;ts:<ts>;`. Firma inválida → 401. Sin `MP_WEBHOOK_SECRET` configurado se acepta sin verificar (solo dev) y se loguea warning.
 
 ---
 
@@ -344,8 +358,14 @@ Límites conocidos: el webhook **no verifica firma** todavía y el intercambio O
 | `JWT_SECRET` | secreto de dev | **cambiar en producción** (≥32 bytes) |
 | `STORAGE_ROOT` | `./data/media` | archivos de media |
 | `MP_ENC_KEY` | clave de dev | cifra tokens MP; rotarla invalida los guardados |
+| `MP_CLIENT_ID` / `MP_CLIENT_SECRET` | vacío | credenciales de la app MP para OAuth |
+| `MP_REDIRECT_URI` | `http://localhost:5173/owner/mp/callback` | redirect URI del OAuth |
+| `MP_OAUTH_BASE` | `https://auth.mercadopago.com.ar/authorization` | URL de autorización OAuth |
+| `MP_WEBHOOK_SECRET` | vacío | secreto de firma `x-signature`; vacío = sin verificar (dev) |
 | `BACKOFFICE_URL` | `http://localhost:5173` | back_urls de MP |
 | `MP_API_BASE` | `https://api.mercadopago.com` | override para tests |
+| `SAAS_BILLING_CRON` | `0 0 6 * * *` | cron del job de facturación SaaS (`-` lo desactiva) |
+| `SAAS_GRACE_DAYS` | `5` | días de mora antes de `past_due` |
 | `app.demo.seed` | `true` | sembrar owner/gym/usuarios demo |
 | `app.demo.password` | `Demo1234!` | password de los demo |
 | `app.catalog.seed-on-start` | `true` | carga idempotente del catálogo |
@@ -395,12 +415,12 @@ node scripts/export-catalog.mjs [ruta/app.db]
 
 > Estado consolidado por fase: `docs/plan-saas.md` §16.2 y §16.7.
 
-1. Webhook MP sin validación de firma/IPN y sin OAuth `code → token`.
-2. Facturación SaaS: solo endpoints; falta job de cobro/renovación y `POST /webhooks/saas`.
+1. ~~Webhook MP sin firma / OAuth `code → token`~~: resuelto (2026-12-18). Firma `x-signature`, OAuth con `state` firmado y refresh automático del access token; ver `MercadoPagoSaasTest`.
+2. ~~Facturación SaaS sin job ni webhook~~: resuelto (`SaasBillingService` + `/webhooks/saas`). Falta cobro automático real contra MP (preapproval/subscriptions) y conciliación de estados.
 3. Acceso facial: se registra el método, sin matching biométrico.
 4. Migración a PostgreSQL + RLS (fase siguiente); el SQL está escrito para ser portable salvo detalles de SQLite.
 5. Reportes: falta serie temporal, export CSV y cierre contable mensual.
 6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
 7. `audit_log`: se escribe pero no hay endpoint de lectura.
 8. Media de socio (`face`/`profile`): `gym_users.photo_asset_id` existe pero ningún endpoint lo actualiza.
-9. ~~Sin `backend/src/test/`~~: `TenantIsolationTest` cubre el aislamiento entre gyms (criterio F0) y CI corre los tests.
+9. ~~Sin `backend/src/test/`~~: `TenantIsolationTest` (aislamiento, criterio F0) + `MercadoPagoSaasTest` (F6) y CI. Tests: 15/15 verdes.

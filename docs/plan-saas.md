@@ -419,7 +419,7 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 
 ---
 
-## 16. Estado de implementación (actualizado 2026-12-16)
+## 16. Estado de implementación (actualizado 2026-12-18)
 
 > Documento de continuidad. Refleja lo que **realmente** existe en el repo, no el objetivo.
 
@@ -433,7 +433,7 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 | F3 app_movile | ❌ sin empezar | Sigue siendo el clon original SvelteKit+SQLite. Sin SPA ni Capacitor. |
 | F4 inventario+media | ✅ backoffice hecho / 🔶 móvil | `GymExerciseController` + `MediaController` (5/50 MB, Range 206, borrado admin). `/admin/inventario` sube foto/video y sirve media por proxy BFF. Falta el picker en app móvil. |
 | F5 trainer/rutinas | 🔶 backend ✅ / UI ❌ | Endpoints completos (ver §16.3). Faltan pantallas de trainer y `/rutina` del socio. |
-| F6 MP + SaaS | 🔶 parcial | Conexión cifrada AES-GCM, preferencia real, webhook idempotente por `paymentId`. **Falta** firma de webhook y OAuth `code→token`. Suscripción SaaS: endpoints, sin job de cobro. |
+| F6 MP + SaaS | 🔶 backend casi completo | Conexión cifrada AES-GCM, preferencia real, OAuth `connect-url` + `code→token` con `state` firmado y refresh automático, webhook con firma `x-signature` (HMAC-SHA256). Suscripción SaaS con job diario idempotente (`SaasBillingService`) y `POST /webhooks/saas`. **Falta**: cobro automático real contra MP (preapproval) y conciliación; pantallas OAuth en `/owner`. |
 | F7 Postgres/S3/reportes/emails/2FA | ❌ | Pendiente. |
 
 ### 16.2 Backend — 15 controladores
@@ -445,14 +445,17 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 - **Revalidación de rol y pertenencia en cada request** contra `gym_users`/`owner_users` en `TenantFilter` (ya no confía solo en claims). Desactivar un usuario corta el acceso al instante (401→403 según token, probado 403).
 - Endpoints agregados: `GET /gyms/{id}/trainers`, `POST /gyms/{id}/routines/{id}/days`, `POST /gyms/{id}/routine-days/{id}/items`, `POST /gyms/{id}/workout-sessions/{id}/sets`, `GET /gyms/{id}/socios/{id}/progress`, `POST /gyms/{id}/users/{id}/activate|deactivate`, `GET /gyms/{id}/reports/attendance`.
 
+**Cerrado en la iteración 2026-12-18 (F6 backend):**
+- MP: OAuth real (`GET /owners/{id}/mercadopago/connect-url` + `POST .../oauth/callback`, `state` HMAC con expiración), tokens cifrados con `token_expires_at` y refresh automático ante vencimiento, webhook con validación de firma `x-signature` (401 si inválida). Migración `V2__mp_oauth.sql`.
+- SaaS: `SaasBillingService` (`@Scheduled`, cron `SAAS_BILLING_CRON`) factura una vez por período, marca `past_due` pasada la gracia (`SAAS_GRACE_DAYS`) y `POST /webhooks/saas` aprueba/rechaza por `provider_ref` reactivando la suscripción.
+
 **Pendientes backend:**
-- MP: verificar firma/IPN del webhook y hacer OAuth `code→token` real (hoy `accessToken` se carga a mano).
-- SaaS: job de facturación/renovación y webhook `/webhooks/saas`.
+- MP/SaaS: cobro automático real contra MP (preapproval/suscripción recurrente) y conciliación; el job SaaS hoy genera el pago `pending`, no debita.
 - Exponer `audit_log` (se escribe pero no hay endpoint de lectura).
 - Endpoints de media de socio (`face`/`profile`) cableados a `gym_users.photo_asset_id`
   (hoy el campo existe en la entidad pero ningún PATCH lo setea).
 - CSRF double-submit si el backoffice pasa a usar cookies para todo.
-- Tests de aislamiento (`backend/src/test/` no existe → criterio F0 incumplido) y CI en `.github/`.
+- Botón/flujo OAuth de MP en `/owner` (hoy la UI usa conexión manual; el endpoint OAuth ya existe).
 - `docs/api-backend.md` es el contrato vivo; mantenerlo sincronizado.
 
 **Pendientes backoffice:**
@@ -503,7 +506,7 @@ Credenciales demo (gym 1, owner 1, password `Demo1234!`): `owner@`, `admin@`, `m
 
 1. **Calidad**: ✅ hecho (2026-12-18). `TenantIsolationTest` (10 casos) + `.github/workflows/ci.yml` (backend `mvnw test`/`package`, backoffice `npm ci` + `npm run build`).
 2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y rutas `exercise-media`/`uploads`/`socio`/`registro` eliminados; selector de sede + `/owner` + `/admin/inventario` con foto/video.
-3. **F6**: firma de webhook MP + OAuth `code→token` + job SaaS.
+3. **F6**: ✅ backend (2026-12-18): firma de webhook MP + OAuth `code→token` + refresh + job SaaS + `/webhooks/saas` (`MercadoPagoSaasTest`). Pendiente: preapproval real y UI OAuth en `/owner`.
 4. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.
 5. **F5 UI**: pantallas de trainer, `/rutina` del socio y `/admin/trainers` con asignaciones en el backoffice.
 6. **Quick wins backend**: exponer `audit_log` + media de socio (`face`/`profile`) + PATCH de `photo_asset_id`.

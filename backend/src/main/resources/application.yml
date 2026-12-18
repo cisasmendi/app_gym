@@ -51,6 +51,14 @@ app:
   mp:
     enc-key: ${MP_ENC_KEY:dev-only-mp-encryption-key-change-me}
     api-base: ${MP_API_BASE:https://api.mercadopago.com}
+    oauth-base: ${MP_OAUTH_BASE:https://auth.mercadopago.com.ar/authorization}
+    client-id: ${MP_CLIENT_ID:}
+    client-secret: ${MP_CLIENT_SECRET:}
+    redirect-uri: ${MP_REDIRECT_URI:http://localhost:5173/owner/mp/callback}
+    webhook-secret: ${MP_WEBHOOK_SECRET:}
+  saas:
+    billing-cron: ${SAAS_BILLING_CRON:0 0 6 * * *}
+    grace-days: ${SAAS_GRACE_DAYS:5}
   web:
     backoffice-url: ${BACKOFFICE_URL:http://localhost:5173}
   media:

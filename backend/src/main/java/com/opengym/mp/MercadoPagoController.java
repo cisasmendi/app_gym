@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.Map;
 
 import com.opengym.tenancy.TenantContext;
-import com.opengym.util.Crypto;
 import com.opengym.util.Dates;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -22,14 +21,15 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ResponseStatusException;
 
 /**
- * Mercado Pago por owner (OAuth de la cuenta del gimnasio). Los tokens se guardan
- * cifrados. La confirmacion real del webhook (firma/IPN) queda pendiente de la
- * integracion completa; aca se expone el minimo: conexion, preferencia y aviso.
+ * Mercado Pago por owner (cuenta del gimnasio). Tokens cifrados y refresco automatico
+ * (ver {@link MercadoPagoService}). Flujo OAuth: connect-url -> callback con code/state.
+ * Webhook con verificacion de firma x-signature. La carga manual (PUT) queda como fallback.
  */
 @RestController
 @RequestMapping("/api/v1")
@@ -41,70 +41,56 @@ public class MercadoPagoController {
     public record WebhookRequest(String type, String externalReference, String status, String paymentId) {
     }
 
+    public record OAuthCallbackRequest(String code, String state) {
+    }
+
     private final JdbcTemplate jdbc;
-    private final Crypto crypto;
+    private final MercadoPagoService mp;
     private final String apiBase;
     private final String backofficeUrl;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
 
-    public MercadoPagoController(JdbcTemplate jdbc,
-            @Value("${app.mp.enc-key}") String encKey,
+    public MercadoPagoController(JdbcTemplate jdbc, MercadoPagoService mp,
             @Value("${app.mp.api-base:https://api.mercadopago.com}") String apiBase,
             @Value("${app.web.backoffice-url:http://localhost:5173}") String backofficeUrl) {
         this.jdbc = jdbc;
-        this.crypto = new Crypto(encKey);
+        this.mp = mp;
         this.apiBase = apiBase;
         this.backofficeUrl = backofficeUrl;
     }
 
     @GetMapping("/owners/{ownerId}/mercadopago")
     public Map<String, Object> status() {
-        long ownerId = TenantContext.require().ownerId();
-        List<Map<String, Object>> rows = jdbc.query("""
-                select mp_user_id, live_mode, connected_at, updated_at from mp_connections where owner_id = ?""",
-                (rs, i) -> {
-                    Map<String, Object> row = new LinkedHashMap<>();
-                    row.put("mpUserId", rs.getString("mp_user_id"));
-                    row.put("liveMode", rs.getInt("live_mode") == 1);
-                    row.put("connectedAt", rs.getString("connected_at"));
-                    row.put("updatedAt", rs.getString("updated_at"));
-                    return row;
-                }, ownerId);
-        if (rows.isEmpty()) {
-            return Map.of("connected", false);
-        }
-        Map<String, Object> body = new LinkedHashMap<>(rows.get(0));
-        body.put("connected", true);
-        return body;
+        return mp.status(TenantContext.require().ownerId());
     }
 
+    /** Inicia OAuth: devuelve la URL de autorizacion de Mercado Pago con state firmado. */
+    @GetMapping("/owners/{ownerId}/mercadopago/connect-url")
+    public Map<String, Object> connectUrl() {
+        TenantContext.Tenant tenant = TenantContext.require();
+        return mp.authorizationUrl(tenant.ownerId(), tenant.userId());
+    }
+
+    /** Callback OAuth: canjea code por tokens (access + refresh cifrados). */
+    @PostMapping("/owners/{ownerId}/mercadopago/oauth/callback")
+    public Map<String, Object> oauthCallback(@RequestBody OAuthCallbackRequest request) {
+        long ownerId = TenantContext.require().ownerId();
+        if (request == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Faltan code y state");
+        }
+        return mp.exchangeCode(ownerId, request.code(), request.state());
+    }
+
+    /** Conexion manual (fallback si no hay credenciales OAuth de app). */
     @PutMapping("/owners/{ownerId}/mercadopago")
     public Map<String, Object> connect(@RequestBody ConnectionRequest request) {
         long ownerId = TenantContext.require().ownerId();
         if (request == null || request.accessToken() == null || request.accessToken().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "accessToken es obligatorio");
         }
-        String now = Dates.now();
-        Integer exists = jdbc.queryForObject(
-                "select count(*) from mp_connections where owner_id = ?", Integer.class, ownerId);
-        if (exists != null && exists > 0) {
-            jdbc.update("""
-                    update mp_connections set access_token_enc = ?, refresh_token_enc = ?, mp_user_id = ?,
-                      live_mode = ?, updated_at = ? where owner_id = ?""",
-                    crypto.encrypt(request.accessToken().trim()),
-                    request.refreshToken() == null ? null : crypto.encrypt(request.refreshToken()),
-                    request.mpUserId(),
-                    request.liveMode() != null && request.liveMode() ? 1 : 0,
-                    now, ownerId);
-        } else {
-            jdbc.update("""
-                    insert into mp_connections (owner_id, mp_user_id, access_token_enc, refresh_token_enc,
-                       live_mode, connected_at)
-                    values (?, ?, ?, ?, ?, ?)""",
-                    ownerId, request.mpUserId(), crypto.encrypt(request.accessToken().trim()),
-                    request.refreshToken() == null ? null : crypto.encrypt(request.refreshToken()),
-                    request.liveMode() != null && request.liveMode() ? 1 : 0, now);
-        }
+        mp.saveTokens(ownerId, new MercadoPagoService.OAuthTokens(
+                request.accessToken().trim(), request.refreshToken(), request.mpUserId(),
+                request.liveMode() != null && request.liveMode(), null));
         return Map.of("connected", true);
     }
 
@@ -124,7 +110,7 @@ public class MercadoPagoController {
         if (!"pending".equals(payment.get("status")) || !"mercadopago".equals(payment.get("method"))) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "El pago no está pendiente de Mercado Pago");
         }
-        String token = accessToken(ownerId);
+        String token = mp.accessToken(ownerId);
         String planName = (String) payment.get("plan_name");
         long amount = ((Number) payment.get("amount_cents")).longValue();
 
@@ -152,9 +138,14 @@ public class MercadoPagoController {
     }
 
     @PostMapping("/webhooks/mercadopago")
-    public Map<String, Object> webhook(@RequestBody WebhookRequest request) {
+    public Map<String, Object> webhook(@RequestBody WebhookRequest request,
+            @RequestHeader(name = "x-signature", required = false) String signature,
+            @RequestHeader(name = "x-request-id", required = false) String requestId) {
         if (request == null || request.externalReference() == null) {
             return Map.of("ok", true, "ignored", true);
+        }
+        if (!mp.verifyWebhookSignature(signature, requestId, request.externalReference())) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Firma de webhook inválida");
         }
         long paymentId;
         try {
@@ -268,15 +259,6 @@ public class MercadoPagoController {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Pago inexistente para este owner");
         }
         return rows.get(0);
-    }
-
-    private String accessToken(long ownerId) {
-        List<String> rows = jdbc.queryForList(
-                "select access_token_enc from mp_connections where owner_id = ?", String.class, ownerId);
-        if (rows.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT, "Mercado Pago no está conectado");
-        }
-        return crypto.decrypt(rows.get(0));
     }
 
     private Map<String, Object> postJson(String path, String token, Map<String, Object> body) {

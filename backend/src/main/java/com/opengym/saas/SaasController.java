@@ -25,10 +25,24 @@ public class SaasController {
     public record SubscriptionRequest(Long saasPlanId, String mpSubscriptionId) {
     }
 
-    private final JdbcTemplate jdbc;
+    public record SaasWebhookRequest(String providerRef, String status, Long ownerId) {
+    }
 
-    public SaasController(JdbcTemplate jdbc) {
+    private final JdbcTemplate jdbc;
+    private final SaasBillingService billing;
+
+    public SaasController(JdbcTemplate jdbc, SaasBillingService billing) {
         this.jdbc = jdbc;
+        this.billing = billing;
+    }
+
+    /** Webhook publico del proveedor de cobro SaaS (idempotente por providerRef). */
+    @org.springframework.web.bind.annotation.PostMapping("/webhooks/saas")
+    public Map<String, Object> saasWebhook(@RequestBody SaasWebhookRequest request) {
+        if (request == null || request.providerRef() == null || request.providerRef().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "providerRef es obligatorio");
+        }
+        return billing.applyWebhook(request.providerRef(), request.status(), request.ownerId());
     }
 
     @GetMapping("/saas/plans")

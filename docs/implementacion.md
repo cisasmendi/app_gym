@@ -1,7 +1,7 @@
 # Implementación — openGym Gestión
 
-**Versión:** 0.4.1
-**Fecha:** 16/12/2026
+**Versión:** 0.5.0
+**Fecha:** 18/12/2026
 **Base:** `docs/detalle.md` (historias de usuario v1.0), `docs/plan-saas.md`, `docs/api-backend.md`
 
 Documento técnico de lo implementado: arquitectura, autenticación BFF, rutas, flujos,
@@ -243,8 +243,14 @@ Eliminadas en F2: `/socio/*`, `/registro`, `/exercise-media/[...path]`, `/upload
 - **Reportes**: `/reports/dashboard` (incluye `newThisMonth`, `todayVisitsCount`,
   `yesterdayVisits`, `byPlan`, `last7`, `peakHour`), `/reports/expenses`.
 - **Owner**: `/owners/{id}/gyms`, `/owners/{id}/summary`, Mercado Pago
-  (`/owners/{id}/mercadopago`), SaaS (`/saas/plans`, `/owners/{id}/subscription`,
-  `/owners/{id}/saas-payments`).
+  (`/owners/{id}/mercadopago` + `connect-url` / `oauth/callback`), SaaS (`/saas/plans`,
+  `/owners/{id}/subscription`, `/owners/{id}/saas-payments`).
+- **Mercado Pago**: OAuth `code→token` con `state` firmado (HMAC, 10 min); tokens cifrados
+  AES-GCM + `token_expires_at` y refresh automático vía `grant_type=refresh_token`.
+  Webhook `POST /webhooks/mercadopago` valida `x-signature` (`ts`/`v1`, HMAC-SHA256 sobre
+  `id:<ref>;request-id:<id>;ts:<ts>;`) → 401 si inválida. Sin `MP_WEBHOOK_SECRET` (dev) se acepta
+  con warning. `saas_payments`/`saas_suscripción`: job diario `SaasBillingService`
+  (`SAAS_BILLING_CRON`) + `POST /webhooks/saas`.
 - **Catálogo**: el explorador carga `getCatalogue()` (paginado `lang=en`), `getAliases()` y
   `getLangPacks(lang)` desde el backend; `getDetails(lang)` arma instrucciones EN y
   descripciones del idioma actual.
@@ -288,6 +294,9 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
     devuelve `image/jpeg` y `video/mp4`, y borrado.
 - Smokes previos de la iteración: login manager, `/manager`, `/manager/caja`, socios/planes/
   cobros/gastos/managers de admin.
+- Backend `mvnw -B test` (2026-12-18): 15/15 verdes — `TenantIsolationTest` (10 casos) y
+  `MercadoPagoSaasTest` (5: OAuth connect-url/callback, refresh de token, firma webhook MP,
+  job SaaS idempotente + mora, webhook SaaS). CI en `.github/workflows/ci.yml`.
 
 ---
 
@@ -301,8 +310,8 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
    Sigue siendo el clon legado SvelteKit + SQLite.
 3. **F5 trainer**: UI móvil (mis socios, inventario, editor de rutina, sesiones) y `/rutina`
    del socio; en el backoffice falta `/admin/trainers` y asignaciones en `/admin`.
-4. **F6 Mercado Pago/SaaS**: firma/IPN de webhook, OAuth `code→token`, job de cobro/renovación
-   SaaS y `POST /webhooks/saas`.
+4. **F6 Mercado Pago/SaaS**: backend listo (firma de webhook, OAuth `code→token` + refresh,
+   job SaaS, `POST /webhooks/saas`). Falta cobro automático real (preapproval) y botón OAuth en `/owner`.
 5. **Backend**: exponer `audit_log`; endpoints de media de socio (`face`/`profile`) cableados
    a `gym_users.photo_asset_id`; CSRF double-submit si el backoffice usa cookies para todo.
 6. **F7**: PostgreSQL/RLS, S3, reportes exportables, emails, 2FA.
