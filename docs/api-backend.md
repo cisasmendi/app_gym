@@ -403,4 +403,4 @@ node scripts/export-catalog.mjs [ruta/app.db]
 6. Refresh cookie: si el backoffice usa cookies para todo, activar CSRF double-submit.
 7. `audit_log`: se escribe pero no hay endpoint de lectura.
 8. Media de socio (`face`/`profile`): `gym_users.photo_asset_id` existe pero ningún endpoint lo actualiza.
-9. Sin `backend/src/test/` (falta el test de aislamiento entre gyms del criterio F0).
+9. ~~Sin `backend/src/test/`~~: `TenantIsolationTest` cubre el aislamiento entre gyms (criterio F0) y CI corre los tests.

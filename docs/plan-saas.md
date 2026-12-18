@@ -427,7 +427,7 @@ Migración a PostgreSQL con RLS, `S3Storage`, exportación PDF/Excel, emails tra
 
 | Fase | Estado | Detalle |
 |---|---|---|
-| F0 esqueleto backend | ✅ hecho (🔶 test) | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). **Falta** el test automático de aislamiento entre gyms (`backend/src/test/` no existe). |
+| F0 esqueleto backend | ✅ hecho | Spring Boot 4.1.3, Java 25, Maven wrapper, Flyway `V1__schema.sql`, `ddl-auto=validate`, JWT, `TenantFilter`/`TenantContext`, `CatalogSeeder` (5632 ej.), seed demo (1 owner + 1 gym + 5 roles). Test de aislamiento en `backend/src/test/java/com/opengym/tenancy/TenantIsolationTest.java` (10 casos: lectura/escritura cruzada por ruta y parámetro, owner transversal, sede ajena, rol insuficiente, desactivación inmediata). |
 | F1 dominio núcleo | ✅ hecho | Auth (login/refresh rotativo/logout/lockout), usuarios+`gym_users`, planes, membresías, pagos, caja, acceso/asistencia, gastos/recurrentes/categorías, reportes, auditoría. |
 | F2 backoffice BFF | ✅ hecho | Backoffice 100% API vía BFF: tokens en cookies `httpOnly` (`og_at`/`og_rt`), sesión firmada `sid`, sin SQLite. Selector de sede, `/owner` y `/admin/inventario` con upload de foto/video. |
 | F3 app_movile | ❌ sin empezar | Sigue siendo el clon original SvelteKit+SQLite. Sin SPA ni Capacitor. |
@@ -501,7 +501,7 @@ Credenciales demo (gym 1, owner 1, password `Demo1234!`): `owner@`, `admin@`, `m
 
 ### 16.7 Próximos pasos (en orden)
 
-1. **Calidad**: tests de aislamiento entre gyms en `backend/src/test/` + CI (`.github/workflows`) con `mvnw package` y `npm run build`.
+1. **Calidad**: ✅ hecho (2026-12-18). `TenantIsolationTest` (10 casos) + `.github/workflows/ci.yml` (backend `mvnw test`/`package`, backoffice `npm ci` + `npm run build`).
 2. **F2**: ✅ cerrado. `gym.js`/catálogo portados a `backendFetch`; `db.js`/`schema.js`/`catalog.js`/`media.js`/`uploads.js` y rutas `exercise-media`/`uploads`/`socio`/`registro` eliminados; selector de sede + `/owner` + `/admin/inventario` con foto/video.
 3. **F6**: firma de webhook MP + OAuth `code→token` + job SaaS.
 4. **F3**: convertir `app_movile` a SPA+Capacitor con cliente de API y caché de catálogo.

@@ -295,8 +295,8 @@ Reglas de negocio detalladas en `docs/plan-saas.md` §8–§11.
 
 > Fuente de verdad del estado: `docs/plan-saas.md` §16. Resumen sincronizado (2026-12-16):
 
-1. **Tests de aislamiento + CI**: `backend/src/test/` no existe (criterio de aceptación F0
-   incumplido); sin workflows en `.github/` (build backend + backoffice manual).
+1. ~~Tests de aislamiento + CI~~: **hecho (2026-12-18)**. `backend/src/test/java/com/opengym/tenancy/TenantIsolationTest.java`
+   (10 casos) y `.github/workflows/ci.yml` (backend `mvnw test` + `package`, backoffice `npm ci` + `npm run build`).
 2. **F3 app_movile**: SPA + Capacitor, cliente de API, caché de catálogo, portal del socio.
    Sigue siendo el clon legado SvelteKit + SQLite.
 3. **F5 trainer**: UI móvil (mis socios, inventario, editor de rutina, sesiones) y `/rutina`
